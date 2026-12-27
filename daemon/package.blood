@@ -1,0 +1,6 @@
+Package {
+  name: "memd"
+  entry: "memd.main"
+  ffi: .Some { value: Ffi { symbols: [] } }
+  deps: [Dep { name: "store", allow_ffi: true, source: .Path { path: "../store" } }]
+}

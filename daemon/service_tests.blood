@@ -1,0 +1,111 @@
+namespace memd
+
+test "a revoked or ambiguous grant denies reads" {
+  let token = "abababababababababababababababababababababababababababababababab"
+  let grant = Grant { agent: "scout", token_sha256: "271a413bd339c5709fdceaec41f14f11e9fbfb5042d72d331c65f32b284cd09a", expires: 100, calls: ["read"] }
+  let policy = Policy { version: 1, grants: [grant.clone()] }
+  assert policy.allows("scout", token, "read", 99)
+  assert !policy.allows("chief", token, "read", 99)
+  assert !policy.allows("scout", token, "read", 100)
+  policy.grants.push(move grant)
+  assert !policy.allows("scout", token, "read", 99)
+  policy.grants.clear()
+  assert !policy.allows("scout", token, "read", 99)
+}
+
+test "FTS5 floors nonpositive IDF and counts token frequency and document length" {
+  assert inverse_frequency(2, 1) == 0.000001
+  assert inverse_frequency(3, 2) == 0.000001
+  let rare = inverse_frequency(5, 1)
+  assert rare > 1.09861228866 && rare < 1.09861228868
+  assert contribution(rare, 2.0, 3.0, 3.0) > contribution(rare, 1.0, 3.0, 3.0)
+  assert contribution(rare, 1.0, 4.0, 3.0) < contribution(rare, 1.0, 3.0, 3.0)
+}
+
+test "the query window counts characters and preserves short document tokens" {
+  let terms = lexemes("A café, orchard", 6)
+  assert terms.len() == 2
+  assert terms[0] == "a" && terms[1] == "café"
+  assert common("the") && !common("orchard")
+}
+
+test "open MCP initializes, lists tools and resources, plans calls, and handles notifications" {
+  let init_default = mcp_route_line("{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\"}")
+  assert init_default is .Respond { json } && json.contains("\"protocolVersion\":\"2025-06-18\"") && json.contains("\"name\":\"memd\"")
+  let init = mcp_route_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}")
+  assert init is .Respond { json } && json.contains("\"protocolVersion\":\"2025-03-26\"") && json.contains("\"name\":\"memd\"")
+  let init_old = mcp_route_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}")
+  assert init_old is .Respond { json } && json.contains("\"protocolVersion\":\"2024-11-05\"")
+  let notif = mcp_route_line("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+  assert notif is .Ignore
+  let tools = mcp_route_line("{\"jsonrpc\":\"2.0\",\"id\":\"t1\",\"method\":\"tools/list\"}")
+  assert tools is .Respond { json } && json.contains("\"memory_remember\"") && json.contains("\"memory_prime\"") && json.contains("\"memory_forget\"")
+  let res = mcp_route_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/list\"}")
+  assert res is .Respond { json } && json.contains("memd://capabilities")
+  let ping = mcp_route_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}")
+  assert ping is .Respond { json } && json == "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}"
+  let bad_json = mcp_route_line("{broken")
+  assert bad_json is .Respond { json } && json.contains("-32700")
+  let unknown = mcp_route_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"nope\"}")
+  assert unknown is .Respond { json } && json.contains("-32601")
+  let plan = mcp_route_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_remember\",\"arguments\":{\"content\":\"use UTC\"}}}")
+  assert plan is .CallTool { id_raw, method, path, body, anonymous } && id_raw == "5" && method == "POST" && path == "/v1/memories" && body.contains("use UTC") && !anonymous
+}
+
+test "open MCP enforces JSON-RPC 2.0 envelopes, IDs, params, and batches" {
+  let no_ver = mcp_route_line("{\"id\":1,\"method\":\"ping\"}")
+  assert no_ver is .Respond { json } && json.contains("-32600") && json.contains("\"id\":1")
+  let wrong_ver = mcp_route_line("{\"jsonrpc\":\"1.0\",\"id\":2,\"method\":\"ping\"}")
+  assert wrong_ver is .Respond { json } && json.contains("-32600") && json.contains("\"id\":2")
+  let empty_obj = mcp_route_line("{}")
+  assert empty_obj is .Respond { json } && json.contains("-32600") && json.contains("\"id\":null")
+  let no_method = mcp_route_line("{\"jsonrpc\":\"2.0\"}")
+  assert no_method is .Respond { json } && json.contains("-32600") && json.contains("\"id\":null")
+  let bad_ids: Vec<str> = [
+    "{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"ping\"}",
+    "{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"ping\"}",
+    "{\"jsonrpc\":\"2.0\",\"id\":[],\"method\":\"ping\"}",
+    "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}",
+    "{\"jsonrpc\":\"2.0\",\"id\":1.5,\"method\":\"ping\"}",
+    "{\"jsonrpc\":\"2.0\",\"id\":1e2,\"method\":\"ping\"}",
+  ]
+  for raw in bad_ids {
+    let r = mcp_route_line(raw)
+    assert r is .Respond { json } && json.contains("-32600") && json.contains("\"id\":null")
+  }
+  let bad_params: Vec<str> = [
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":123}",
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":\"str\"}",
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":[]}",
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":null}",
+  ]
+  for raw in bad_params {
+    let r = mcp_route_line(raw)
+    assert r is .Respond { json } && json.contains("-32602") && json.contains("\"id\":1")
+  }
+  let empty_batch = mcp_route_line("[]")
+  assert empty_batch is .Respond { json } && json.contains("-32600") && json.contains("\"id\":null")
+  let notif_batch = mcp_route_line("[{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}]")
+  assert notif_batch is .Ignore
+  let batch = mcp_route_line("[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"},{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}]")
+  assert batch is .Batch { actions } && actions.len() == 2
+}
+
+test "MCP HTTP reply parser fails closed on framing, truncation, and content-type errors" {
+  let ok200: Option<Reply> = try parse_http_reply("HTTP/1.1 200 \r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 9\r\n\r\n{\"ok\":12}")
+  assert ok200 is .Some(r) && r.status == 200 && r.body == "{\"ok\":12}"
+  let ok204: Option<Reply> = try parse_http_reply("HTTP/1.1 204 \r\nConnection: close\r\n\r\n")
+  assert ok204 is .Some(r) && r.status == 204 && r.body.is_empty()
+  let bad_replies: Vec<str> = [
+    "HTTP/1.1 200 \r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n{\"ok\":1}",
+    "HTTP/1.1 200 \r\nContent-Type: application/json\r\nContent-Length: 5\r\n\r\n{\"ok\"",
+    "HTTP/1.1 200 \r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n{}",
+    "HTTP/1.1 200 \r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+    "HTTP/1.1 200 \r\nContent-Type: application/json\r\n\r\n{}",
+    "HTTP/1.1 204 \r\nConnection: close\r\n\r\n{}",
+  ]
+  for wire in bad_replies {
+    let parsed: Option<Reply> = try parse_http_reply(wire)
+    assert parsed.is_none()
+  }
+}

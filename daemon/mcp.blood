@@ -1,0 +1,164 @@
+namespace memd
+
+// Open Model Context Protocol (MCP) stdio bridge to `memd serve`.
+// Connects over the owner-only Unix socket so single-writer store locking
+// and per-request access policy stay intact.
+
+struct McpConfig { socket: str, agent: str, credentials: Option<str>, token: str }
+
+@derive(std.Json)
+struct McpCredEntry { agent: str, token: str }
+
+@derive(std.Json)
+struct McpCredDoc { version: u64, socket: str, tokens: Vec<McpCredEntry> }
+
+fn mcp_auth_header(cfg: McpConfig) -> str needs { std.os.Libc } fails { store.Invalid, std.os.Errno } {
+  if cfg.credentials is .Some(path) {
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let fd = std.os.open(path, flags, 0)?
+    defer std.os.close_quiet(move fd)
+    let st = fd.fstat()?
+    let .Some(uid) = std.os.current_euid() else { fail store.Invalid {} }
+    if std.sys.stat_uid(st) != uid || std.sys.stat_mode(st) != 0o100600 ||
+        std.sys.stat_nlink(st) != 1 || std.sys.stat_size(st) > 1048576 {
+      fail store.Invalid {}
+    }
+    let bytes = std.bytes.Bytes.new()
+    let chunk = [0u8; 8192]
+    loop {
+      let n = fd.read(mut chunk)?
+      if n == 0 { break }
+      if bytes.len() + n > 1048576 { fail store.Invalid {} }
+      bytes.push_bytes(chunk[0..n])
+    }
+    let parsed: Option<McpCredDoc> = try { std.json.decode<McpCredDoc>(bytes.to_str()?)? }
+    let .Some(doc) = parsed else { fail store.Invalid {} }
+    if doc.version != 1 || doc.socket != cfg.socket { fail store.Invalid {} }
+    for entry in doc.tokens {
+      if entry.agent == cfg.agent && hex64(entry.token) {
+        return "Authorization: Bearer ${entry.token}\r\n"
+      }
+    }
+    fail store.Invalid {}
+  }
+  if !cfg.token.is_empty() {
+    if !hex64(cfg.token) { fail store.Invalid {} }
+    return "Authorization: Bearer ${cfg.token}\r\n"
+  }
+  ""
+}
+
+fn mcp_http_exchange(cfg: McpConfig, method: str, path: str, body: str, anonymous: bool) -> Reply
+    needs { std.os.Libc } fails { store.Invalid, std.os.Errno, std.Malformed } {
+  let .Some(uid) = std.os.current_euid() else { fail store.Invalid {} }
+  let st = std.os.lstat(cfg.socket)?
+  if std.sys.stat_uid(st) != uid || (std.sys.stat_mode(st) & 0o170077) != 0o140000 {
+    fail store.Invalid {}
+  }
+  let auth = if anonymous { "" } else { mcp_auth_header(cfg)? }
+  if !anonymous && !store.valid_agent(cfg.agent) { fail store.Invalid {} }
+  let fd = std.os.unix_connect_nonblocking(cfg.socket)?
+  defer std.os.close_quiet(move fd)
+  if std.os.unix_peer(fd)?.uid() != uid { fail store.Invalid {} }
+  let wire = if anonymous {
+    "$method $path HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+  } else {
+    "$method $path HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nMemory-Agent: ${cfg.agent}\r\n${auth}Content-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+  }
+  send_reply(fd, std.bytes.of_str(wire))?
+  let bytes = std.bytes.Bytes.new()
+  let chunk = [0u8; 8192]
+  let deadline = io_deadline()
+  loop {
+    let n = receive(fd, mut chunk, deadline)?
+    if n == 0 { break }
+    if bytes.len() + n > 8388608 { fail store.Invalid {} }
+    bytes.push_bytes(chunk[0..n])
+  }
+  parse_http_reply(bytes.to_str()?)?
+}
+
+fn mcp_execute(cfg: McpConfig, move action: McpAction) -> Option<str> needs { std.os.Libc } {
+  match move action {
+    .Ignore => .None,
+    .Respond { json } => .Some(json),
+    .ReadCapabilities { id_raw } => {
+      let reply_res: Option<Reply> = try mcp_http_exchange(cfg, "GET", "/v1/capabilities", "", true)
+      let .Some(reply) = reply_res else {
+        return .Some(rpc_err(id_raw, -32000, "Could not reach memd daemon socket."))
+      }
+      if reply.status != 200 {
+        return .Some(rpc_err(id_raw, -32000, "Failed to read memd capabilities."))
+      }
+      let text = std.json.encode(reply.body)
+      .Some(rpc_ok(id_raw, "{\"contents\":[{\"uri\":\"memd://capabilities\",\"mimeType\":\"application/json\",\"text\":$text}]}"))
+    },
+    .CallTool { id_raw, method, path, body, anonymous } => {
+      let reply_res: Option<Reply> = try mcp_http_exchange(cfg, method, path, body, anonymous)
+      let .Some(reply) = reply_res else {
+        return .Some(rpc_ok(id_raw, mcp_tool_result("{\"error\":{\"code\":\"unavailable\",\"message\":\"Could not reach memd daemon socket or credentials were rejected.\"}}", true)))
+      }
+      let ok = reply.status >= 200 && reply.status < 300
+      let payload = if reply.status == 204 { "{\"forgotten\":true}" } else { reply.body }
+      .Some(rpc_ok(id_raw, mcp_tool_result(payload, !ok)))
+    },
+    .Batch { actions } => {
+      let replies = Vec.new<str>()
+      for sub in move actions {
+        if mcp_execute(cfg, move sub) is .Some(r) {
+          replies.push(move r)
+        }
+      }
+      if replies.is_empty() { return .None }
+      let joined = std.text.join(replies, ",")
+      .Some("[$joined]")
+    },
+  }
+}
+
+fn run_mcp(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio } {
+  let socket = std.sys.Env.var("MEMD_SOCKET") ?? ""
+  let agent = std.sys.Env.var("MEMD_AGENT") ?? ""
+  let i: u64 = 1
+  while i < args.len() {
+    if args[i] == "--socket" && i + 1 < args.len() {
+      socket = args[i + 1].clone()
+      i = i + 2
+    } else if args[i] == "--agent" && i + 1 < args.len() {
+      agent = args[i + 1].clone()
+      i = i + 2
+    } else {
+      std.sys.Stdio.eprintln("Usage: memd mcp [--socket <path>] [--agent <name>]")
+      return 2
+    }
+  }
+  if socket.is_empty() {
+    let resolved: Option<Paths> = try resolve_paths()
+    let .Some(p) = resolved else { return 1 }
+    socket = p.socket
+  }
+  let credentials = std.sys.Env.var("BOTD_MEM_SOCKET_CREDENTIALS")
+  let token = std.sys.Env.var("MEMD_TEST_TOKEN") ?? ""
+  if credentials is .Some(_) && !token.is_empty() {
+    std.sys.Stdio.eprintln("memd mcp: set either BOTD_MEM_SOCKET_CREDENTIALS or MEMD_TEST_TOKEN, not both")
+    return 2
+  }
+  let cfg = McpConfig { socket, agent, credentials, token }
+  let reader = std.io.StdinLineReader.new(std.io.Options.bounded(1048576))
+  let writer = std.io.StdoutWriter.new()
+  loop {
+    let next: Option<Option<str>> = try reader.next_line()
+    let .Some(line_opt) = next else { return 1 }
+    let .Some(line) = line_opt else { break }
+    let action = mcp_route_line(line)
+    if mcp_execute(cfg, move action) is .Some(reply) {
+      let wrote: Option<()> = try {
+        writer.write_str(reply)?
+        writer.write_byte(10)?
+        writer.flush()?
+      }
+      if wrote.is_none() { return 1 }
+    }
+  }
+  0
+}

@@ -12,50 +12,13 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-env:
-  CARGO_TERM_COLOR: always
-  # The botd commit whose `botd memory check` botd-mem must pass. Raise it
-  # with the botd-memory-server pin in Cargo.toml.
-  BOTD_REV: 65582302424c758eebd4ab4dd0959873c4c03a49
-
 jobs:
-  rust:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      # Installs the toolchain and components pinned in rust-toolchain.toml.
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all --check
-      - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked
-
-  # The conformance check every memory server faces, run against a real
-  # botd-mem on its socket.
-  memory-check:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --locked
-      - name: install botd's check
-        run: cargo install --locked --git https://github.com/odonckers/botd --rev "$BOTD_REV" botd --bin botd --root "$RUNNER_TEMP/botd"
-      - name: check botd-mem
-        run: |
-          export HOME="$RUNNER_TEMP/home" XDG_RUNTIME_DIR=
-          mkdir -p "$HOME"
-          socket=$(target/debug/botd-mem paths | awk -F'\t' '$1 == "socket" { print $2 }')
-          target/debug/botd-mem serve &
-          for _ in $(seq 50); do [ -S "$socket" ] && break; sleep 0.1; done
-          "$RUNNER_TEMP/botd/bin/botd" memory check "$socket"
-
-  blood:
+  blood-linux:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      - name: Install pinned Blood compiler
+      - name: Install pinned Blood 0.0.22 (linux-x86_64)
         working-directory: ${{ runner.temp }}
         run: |
           archive=blood-0.0.22-linux-x86_64.tar.gz
@@ -65,10 +28,29 @@ jobs:
           mkdir blood-sdk
           tar -xzf "$archive" -C blood-sdk
           echo "$RUNNER_TEMP/blood-sdk" >> "$GITHUB_PATH"
-      - run: rustup toolchain install && cargo build --locked
-      - name: Check the service and both Unix socket implementations
-        working-directory: blood
+      - name: Check, VM test, and run full verification suite
         run: |
           blood check
           blood test --engine vm
-          bash verify.sh ../target/debug/botd-mem
+          bash tests/verify.sh
+
+  blood-macos:
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install pinned Blood 0.0.22 (macos-arm64)
+        working-directory: ${{ runner.temp }}
+        run: |
+          archive=blood-0.0.22-macos-arm64.tar.gz
+          curl --fail --location --retry 3 -o "$archive" \
+            "https://github.com/anomalyco/blood/releases/download/v0.0.22/$archive"
+          echo "c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4  $archive" | shasum -a 256 --check
+          mkdir blood-sdk
+          tar -xzf "$archive" -C blood-sdk
+          echo "$RUNNER_TEMP/blood-sdk" >> "$GITHUB_PATH"
+      - name: Check, VM test, and run full verification suite
+        run: |
+          blood check
+          blood test --engine vm
+          bash tests/verify.sh
