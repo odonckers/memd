@@ -49,8 +49,8 @@ fn denied() -> Reply { error(403, "forbidden", "Memory access denied.") }
 fn unsupported() -> Reply { error(501, "unsupported", "This operation is unavailable.") }
 
 fn operation(r: Request) -> str {
-  if r.method == "POST" && r.path == "/v1/prime" { return "prime_with_person" }
-  if r.method == "POST" && r.path == "/v1/triggers" { return "prime_with_person" }
+  if r.method == "POST" && r.path == "/v1/prime" { return "prime" }
+  if r.method == "POST" && r.path == "/v1/triggers" { return "prime" }
   if r.method == "POST" && r.path == "/v1/memories" { return "remember" }
   if r.method == "GET" && r.path == "/v1/memories" { return "list" }
   if r.method == "GET" && r.path == "/v1/working-self" { return "list" }
@@ -467,7 +467,7 @@ fn route(db: store.Store, r: Request, call: str, state: str, cache_dir: str) -> 
       _ => ?,
     }
   }
-  if call == "prime_with_person" && r.path == "/v1/triggers" {
+  if (call == "prime" || call == "prime_with_person") && r.path == "/v1/triggers" {
     if obj.kind()? != .Object { return bad("The body must be a JSON object.") }
     if !no_duplicate_keys(obj, 0)? { return bad("Duplicate key in JSON object.") }
     if !only_fields(obj, ["situation", "cues", "limit"])? {
@@ -687,11 +687,38 @@ fn route(db: store.Store, r: Request, call: str, state: str, cache_dir: str) -> 
     return Reply { status: 201, body: "{\"id\":\"$id\"}" }
   }
   if call == "list" { return list_facts(db, r, state, cache_dir)? }
-  if call == "prime_with_person" {
+  if call == "prime" || call == "prime_with_person" {
     if obj.kind()? != .Object { return bad("The body must be a JSON object.") }
     if !no_duplicate_keys(obj, 0)? { return bad("Duplicate key in JSON object.") }
+    let channel_id: Option<str> = .None
     if obj.opt_field("channel_id")? is .Some(channel) {
-      if !valid_uuid(channel) { return bad("`channel_id` must be a UUID.") }
+      let ch_opt: Option<str> = try channel.as_str()
+      let .Some(ch_str) = ch_opt else { return bad("`channel_id` must be a UUID.") }
+      let parsed: Option<std.Uuid> = try std.Uuid.parse(ch_str)
+      let .Some(uuid) = parsed else { return bad("`channel_id` must be a UUID.") }
+      channel_id = .Some(uuid.text())
+    }
+    let audience_id: Option<str> = .None
+    if obj.opt_field("audience_id")? is .Some(ac) {
+      let a_opt: Option<str> = try ac.as_str()
+      let .Some(a_str) = a_opt else {
+        return bad("`audience_id` must be a printable non-empty string of at most 128 characters.")
+      }
+      if !store.valid_audience_id(a_str) {
+        return bad("`audience_id` must be a printable non-empty string of at most 128 characters.")
+      }
+      audience_id = .Some(a_str)
+    }
+    let timeout_ms: Option<u32> = .None
+    if obj.opt_field("timeout_ms")? is .Some(tc) {
+      let t_opt: Option<u64> = try tc.as_u64()
+      let .Some(t_val) = t_opt else {
+        return bad("`timeout_ms` must be an integer from 10 to 10000.")
+      }
+      if t_val < 10 || t_val > 10000 {
+        return bad("`timeout_ms` must be an integer from 10 to 10000.")
+      }
+      timeout_ms = .Some(t_val.to_u32())
     }
     let event = obj.field("event")?
     let text = try { event.opt_str("text")? ?? "" } catch {
@@ -753,8 +780,9 @@ fn route(db: store.Store, r: Request, call: str, state: str, cache_dir: str) -> 
     }
     let cached_idx = db.load_index(r.agent, cache_dir)?
     let active_day = store.touch_active_day(state, r.agent, store.utc_day_from_ns(std.time.wall_ns()))?
-    let index = index_from_cached_with_options(move cached_idx, opts)
-    return Reply { status: 200, body: prime(index, text, event_cues, effective_goals, active_day, opts, standing, limit, cached, state, r.agent)? }
+    let scope = ScopeFilter { audience_id, channel_id }
+    let index = index_from_cached_scoped(move cached_idx, opts, scope)
+    return Reply { status: 200, body: prime(index, text, event_cues, effective_goals, active_day, opts, standing, limit, cached, state, r.agent, timeout_ms)? }
   }
 
   let is_supersede = call == "edit" && r.path.ends_with("/supersede")

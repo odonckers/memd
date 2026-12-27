@@ -166,6 +166,59 @@ fn accept_tcp(home: Home, db: store.Store, listener: std.os.Fd)
   }
 }
 
+@derive(Eq)
+struct ServeArgs {
+  listen: Option<std.sys.SocketAddr> = .None,
+  socket: Option<str> = .None,
+  access_file: Option<str> = .None,
+  data_dir: Option<str> = .None,
+}
+
+fn valid_abs_path(raw: str) -> Option<str> {
+  if !raw.starts_with("/") || raw.contains("\0") { return .None }
+  let clean = strip_trailing_slashes(raw)
+  if clean == "/" { return .None }
+  let parts = clean[1..clean.len()].clone().split("/")
+  if parts.is_empty() { return .None }
+  for part in parts {
+    if part.is_empty() || part == "." || part == ".." { return .None }
+  }
+  .Some(clean)
+}
+
+fn parse_serve_args(args: Vec<str>) -> Option<ServeArgs> {
+  if args.is_empty() || args[0] != "serve" { return .None }
+  let out = ServeArgs {}
+  let i: u64 = 1
+  while i < args.len() {
+    let flag = args[i]
+    if flag == "--listen" && i + 1 < args.len() {
+      if out.listen is .Some(_) { return .None }
+      let .Some(addr) = parse_listen_addr(args[i + 1]) else { return .None }
+      out.listen = .Some(addr)
+      i = i + 2
+    } else if flag == "--socket" && i + 1 < args.len() {
+      if out.socket is .Some(_) { return .None }
+      let .Some(path) = valid_abs_path(args[i + 1]) else { return .None }
+      out.socket = .Some(path)
+      i = i + 2
+    } else if flag == "--access-file" && i + 1 < args.len() {
+      if out.access_file is .Some(_) { return .None }
+      let .Some(path) = valid_abs_path(args[i + 1]) else { return .None }
+      out.access_file = .Some(path)
+      i = i + 2
+    } else if flag == "--data-dir" && i + 1 < args.len() {
+      if out.data_dir is .Some(_) { return .None }
+      let .Some(dir) = valid_abs_path(args[i + 1]) else { return .None }
+      out.data_dir = .Some(dir)
+      i = i + 2
+    } else {
+      return .None
+    }
+  }
+  .Some(out)
+}
+
 fn path_parent(path: str) -> str fails { store.Invalid } {
   if !path.starts_with("/") || path == "/" || path.contains("\0") { fail store.Invalid {} }
   let slash = path.rfind("/") ?? 0
@@ -173,7 +226,7 @@ fn path_parent(path: str) -> str fails { store.Invalid } {
   path[0..slash].clone()
 }
 
-fn ensure_private_dirs(root: str, target: str) needs { std.os.Libc } fails { store.Invalid, std.os.Errno } {
+fn ensure_private_dirs(private_root: Option<str>, target: str) needs { std.os.Libc } fails { store.Invalid, std.os.Errno } {
   if !target.starts_with("/") || target == "/" || target.contains("\0") { fail store.Invalid {} }
   let parts = target[1..target.len()].clone().split("/")
   if parts.is_empty() { fail store.Invalid {} }
@@ -189,51 +242,72 @@ fn ensure_private_dirs(root: str, target: str) needs { std.os.Libc } fails { sto
     } else {
       let st = std.os.lstat(cur)?
       if (std.sys.stat_mode(st) & 0o170000) != 0o040000 { fail store.Invalid {} }
-      if cur.starts_with("$root/") {
-        store.directory(cur)?
+      if private_root is .Some(root) {
+        if cur.starts_with("$root/") {
+          store.directory(cur)?
+        }
       }
     }
   }
 }
 
-fn run_serve(listen: Option<std.sys.SocketAddr>)
+fn run_serve(args: ServeArgs)
     needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { store.Invalid, std.os.Errno, std.sys.IoError, std.json.Bad, std.Malformed } {
-  let root = std.sys.Env.var("MEMD_TEST_HOME") ?? ""
-  let access = std.sys.Env.var("BOTD_MEM_ACCESS_FILE") ?? ""
-  if !root.starts_with("/") || root == "/" ||
-      root != (std.sys.Env.var("HOME") ?? "") || root != (std.sys.Env.var("XDG_RUNTIME_DIR") ?? "") ||
-      !access.starts_with("/") || !store.present(root)? { fail store.Invalid {} }
-  let end = root.len()
-  while end > 1 && root.byte(end - 1) == 47 { end = end - 1 }
-  if end == 1 { fail store.Invalid {} }
-  root = root[0..end].clone()
-  store.check_path(root)?
-  store.directory(root)?
+  let private_root: Option<str> = .None
+  let raw_test_home = std.sys.Env.var("MEMD_TEST_HOME") ?? ""
+  if !raw_test_home.is_empty() {
+    let .Some(test_root) = valid_abs_path(raw_test_home) else { fail store.Invalid {} }
+    if args.data_dir.is_none() {
+      let home_env = std.sys.Env.var("HOME") ?? ""
+      let rt_env = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+      if raw_test_home != home_env || raw_test_home != rt_env { fail store.Invalid {} }
+    }
+    if !store.present(test_root)? { fail store.Invalid {} }
+    store.check_path(test_root)?
+    store.directory(test_root)?
+    private_root = .Some(test_root)
+  } else if args.data_dir is .Some(dir) {
+    private_root = .Some(dir.clone())
+  }
+  let p = resolve_paths_with_overrides(args.data_dir.clone(), args.socket.clone())?
+  let access = match args.access_file {
+    .Some(path) => path.clone(),
+    .None => {
+      let env_access = std.sys.Env.var("BOTD_MEM_ACCESS_FILE") ?? ""
+      if !env_access.is_empty() {
+        env_access
+      } else {
+        join_path(path_parent(p.config)?, "access.json")
+      }
+    },
+  }
+  if !access.starts_with("/") || access == "/" || access.contains("\0") { fail store.Invalid {} }
   let _ = policy(access)?
-  let p = resolve_paths()?
   let socket = p.socket
   let runtime = path_parent(socket)?
-  ensure_private_dirs(root, runtime)?
+  ensure_private_dirs(private_root.clone(), runtime)?
   store.directory(runtime)?
   let lock = std.os.open(runtime, std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_directory() | std.os.o_nofollow(), 0)?
   defer std.os.close_quiet(move lock)
   std.os.flock(lock, .ExclusiveNonBlocking)?
   let minds = p.minds
   let minds_parent = path_parent(minds)?
-  ensure_private_dirs(root, minds)?
-  store.directory(minds_parent)?
+  ensure_private_dirs(private_root.clone(), minds)?
+  if args.data_dir.is_none() {
+    store.directory(minds_parent)?
+  }
   store.directory(minds)?
   let db = store.open(minds)?
   defer db.close()
   let state_base = p.state_home
   let state_folder = path_parent(p.log)?
-  ensure_private_dirs(root, state_folder)?
+  ensure_private_dirs(private_root.clone(), state_folder)?
   store.directory(state_base)?
   store.directory(state_folder)?
   let cache_base = path_parent(p.index)?
   let _: Option<()> = try {
-    ensure_private_dirs(root, cache_base)?
+    ensure_private_dirs(private_root, cache_base)?
     store.directory(cache_base)?
   }
   if store.present(socket)? {
@@ -248,7 +322,7 @@ fn run_serve(listen: Option<std.sys.SocketAddr>)
     }
   }
   let home = Home { policy: access, state: state_base, cache: cache_base }
-  match listen {
+  match args.listen {
     .None => {
       let listener = std.os.unix_listen_with_mode(socket, 16, 0o600)?
       defer std.os.close_quiet(move listener)
@@ -392,14 +466,14 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock,
   if args.len() >= 1 && args[0] == "dream" { return run_dream(args) }
   if args.len() >= 1 && args[0] == "mcp" { return run_mcp(args) }
   if args.len() >= 1 && args[0] == "serve" {
-    let .Some(listen) = parse_serve_args(args) else {
-      std.sys.Stdio.eprintln("Usage: memd serve [--listen <ip:port>]")
+    let .Some(serve_args) = parse_serve_args(args) else {
+      std.sys.Stdio.eprintln("Usage: memd serve [--socket <path>] [--listen <ip:port>] [--access-file <path>] [--data-dir <dir>]")
       return 2
     }
-    return try { run_serve(listen)?; 0 } catch {
-      _ => { std.sys.Stdio.eprintln("memd: check serve arguments, private test home, socket and access policy."); 1 },
+    return try { run_serve(serve_args)?; 0 } catch {
+      _ => { std.sys.Stdio.eprintln("memd: check serve arguments, data directory, socket and access policy."); 1 },
     }
   }
-  std.sys.Stdio.eprintln("Usage: memd <paths|serve [--listen <ip:port>]|backup <dest>|restore <src>|reindex [--agent <name>]|dream [--agent <name>]|mcp [--socket <path>|--endpoint tcp://<ip>:<port>] [--agent <name>]>")
+  std.sys.Stdio.eprintln("Usage: memd <paths|serve [--socket <path>] [--listen <ip:port>] [--access-file <path>] [--data-dir <dir>]|backup <dest>|restore <src>|reindex [--agent <name>]|dream [--agent <name>]|mcp [--socket <path>|--endpoint tcp://<ip>:<port>] [--agent <name>]>")
   2
 }

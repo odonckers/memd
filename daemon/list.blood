@@ -53,6 +53,7 @@ fn list_facts(db: store.Store, r: Request, state: str, cache_dir: str) -> Reply
   let query_cues = store.Cues {}
   let any_cues = Vec.new<str>()
   let kinds = Set.new<str>()
+  let audience_id: Option<str> = .None
   for param in r.query {
     let value = param.value.clone()
     match param.key {
@@ -95,6 +96,13 @@ fn list_facts(db: store.Store, r: Request, state: str, cache_dir: str) -> Reply
         if limit < 1 || limit > 500 { return bad("`limit` must be from 1 to 500.") }
       },
       "cursor" => { cursor = value },
+      "audience_id" => {
+        if audience_id.is_some() { return bad("`audience_id` may be specified at most once.") }
+        if !store.valid_audience_id(value) {
+          return bad("`audience_id` must be a printable non-empty string of at most 128 characters.")
+        }
+        audience_id = .Some(move value)
+      },
       _ => {},
     }
   }
@@ -109,7 +117,8 @@ fn list_facts(db: store.Store, r: Request, state: str, cache_dir: str) -> Reply
     .None => has_q || has_cues,
   }
   let matches = Vec.new<store.Fact>()
-  let index = index_from_cached_with_options(db.load_index(r.agent, cache_dir)?, opts)
+  let scope = ScopeFilter { audience_id, channel_id: .None }
+  let index = index_from_cached_scoped(db.load_index(r.agent, cache_dir)?, opts, scope)
   match query {
     .None => {
       if has_cues {
