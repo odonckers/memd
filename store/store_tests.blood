@@ -138,7 +138,7 @@ test "index cache fingerprint, codec round-trip, and corruption rejection" {
   assert decode_cache(encoded, "other").is_none()
   assert decode_cache("{corrupt", "scout").is_none()
   assert decode_cache(encoded.replace("MEMDIDX1", "BADMAGIC"), "scout").is_none()
-  assert decode_cache(encoded.replace("\"version\":3", "\"version\":2"), "scout").is_none()
+  assert decode_cache(encoded.replace("\"version\":4", "\"version\":3"), "scout").is_none()
   assert decode_cache(encoded.replace("orchard apples harvest", "orchard apples harvesT"), "scout").is_none()
   assert decode_cache(encoded.replace("\"frequency\":1", "\"frequency\":2"), "scout").is_none()
 }
@@ -344,10 +344,10 @@ test "Phase 3A weights, cues, supersession fields, wire encoding, and cache v3 d
   }
   assert (try render_fact(over_cap, stamp, over_cap.content, false, true)).is_err()
 
-  // 4. Cache v3 indexes cue postings and detects weight/cue tampering via SHA-256 digest
+  // 4. Cache v4 indexes cue postings and detects weight/cue tampering via SHA-256 digest
   let fp: Vec<FileStamp> = [FileStamp { name: "$id.md", mtime_sec: 1, mtime_nsec: 2, ctime_sec: 1, ctime_nsec: 2, size: 100, ino: 9 }]
   let cache = build_cached_index("scout", fp, [parsed.fact])
-  assert cache.version == 3
+  assert cache.version == 4
   assert cache.cue_postings.lookup("where:prod-nas").is_some()
   assert cache.cue_postings.lookup("any:prod-nas").is_some()
   assert cache.cue_postings.lookup("who:alice").is_some()
@@ -375,4 +375,123 @@ test "Phase 3A weights, cues, supersession fields, wire encoding, and cache v3 d
   assert !valid_calendar_day("2026-12-00")
   assert !valid_calendar_day("2026/12/26")
   assert utc_day_from_ns(0) == "1970-01-01"
+}
+
+test "Phase 3B gist, trigger, skill counters, derived_from, audience_id, working-self goals, and cache v4 digest round-trip cleanly" {
+  let id = "01938a6e-7c2b-7f3d-9e41-2a5b6c7d8e9f"
+  let ep1 = "01938a6e-7c2b-7f3d-9e41-000000000101"
+  let ep2 = "01938a6e-7c2b-7f3d-9e41-000000000102"
+  let stamp = "2026-12-26T00:00:00Z"
+
+  // 1. Untouched plain fact stays strictly 13 keys on wire and legacy markdown on disk
+  let plain = Fact {
+    id: id.clone(), mind: "scout", content: "untouched plain fact",
+    recorded_at: stamp.clone(), updated_at: stamp.clone(),
+  }
+  assert !plain.has_phase3_metadata()
+  assert !plain.has_wire_phase3_metadata()
+  assert render_fact(plain, stamp, plain.content, false, true)? == markdown(id, stamp, "untouched plain fact", false)
+  let plain_wire = encode_fact_wire(plain, false)
+  assert !plain_wire.contains("\"gist\"")
+  assert !plain_wire.contains("\"trigger\"")
+  assert !plain_wire.contains("\"success_count\"")
+  assert !plain_wire.contains("\"failure_count\"")
+  assert !plain_wire.contains("\"derived_from\"")
+  assert !plain_wire.contains("\"audience_id\"")
+
+  // 2. Full Phase 3B fields round-trip canonical TOML and wire JSON losslessly
+  let p3b = Fact {
+    id: id.clone(), mind: "scout", content: "Consolidated deployment rollout skill.",
+    recorded_at: stamp.clone(), updated_at: stamp.clone(),
+    kind: "skill", pinned: false, source_type: "consolidated", written_by: "agent",
+    status: "faded",
+    cues: Cues { where_at: ["prod-nas"], task: ["rollout"] },
+    gist: .Some("[where=prod-nas; task=rollout] Consolidated deployment rollout gist."),
+    trigger: ["deploy prod", "cutover checklist"],
+    success_count: 5,
+    failure_count: 2,
+    derived_from: [ep1.clone(), ep2.clone()],
+    audience_id: .Some("team:sre-oncall"),
+  }
+  assert p3b.has_wire_phase3_metadata()
+  let rendered = render_fact(p3b, stamp, p3b.content, false, true)?
+  assert rendered.contains("status = \"faded\"\n")
+  assert rendered.contains("gist = \"[where=prod-nas; task=rollout] Consolidated deployment rollout gist.\"\n")
+  assert rendered.contains("trigger = [\"deploy prod\", \"cutover checklist\"]\n")
+  assert rendered.contains("success_count = 5\n")
+  assert rendered.contains("failure_count = 2\n")
+  assert rendered.contains("derived_from = [\"$ep1\", \"$ep2\"]\n")
+  assert rendered.contains("audience_id = \"team:sre-oncall\"\n")
+
+  let parsed = parse_fact(rendered, id, "scout", stamp)?
+  assert parsed.fact.status == "faded"
+  assert parsed.fact.gist == .Some("[where=prod-nas; task=rollout] Consolidated deployment rollout gist.")
+  assert parsed.fact.trigger == ["deploy prod", "cutover checklist"]
+  assert parsed.fact.success_count == 5
+  assert parsed.fact.failure_count == 2
+  assert parsed.fact.derived_from == [ep1.clone(), ep2.clone()]
+  assert parsed.fact.audience_id == .Some("team:sre-oncall")
+  assert parsed.render(parsed.fact.content, false) == rendered
+
+  let wire = encode_fact_wire(parsed.fact, false)
+  assert wire.contains("\"gist\":\"[where=prod-nas; task=rollout] Consolidated deployment rollout gist.\"")
+  assert wire.contains("\"trigger\":[\"deploy prod\",\"cutover checklist\"]")
+  assert wire.contains("\"success_count\":5")
+  assert wire.contains("\"failure_count\":2")
+  assert wire.contains("\"derived_from\":[\"$ep1\",\"$ep2\"]")
+  assert wire.contains("\"audience_id\":\"team:sre-oncall\"")
+
+  // Demoted status also round-trips cleanly
+  let demoted = Fact {
+    id: id.clone(), mind: "scout", content: "flaky deploy script",
+    recorded_at: stamp.clone(), updated_at: stamp.clone(),
+    kind: "skill", status: "demoted", trigger: ["run deploy"],
+    success_count: 1, failure_count: 3,
+  }
+  let dem_md = render_fact(demoted, stamp, demoted.content, false, true)?
+  let dem_parsed = parse_fact(dem_md, id, "scout", stamp)?
+  assert dem_parsed.fact.status == "demoted" && dem_parsed.fact.failure_count == 3
+
+  // 3. Invalid Phase 3B TOML inputs fail closed
+  let over_trig = std.text.repeat("t", 257)
+  let over_aud = std.text.repeat("a", 129)
+  let bad_p3b_docs: Vec<str> = [
+    "+++\nid = \"$id\"\nkind = \"fact\"\nrecorded_at = $stamp\nwritten_by = \"agent\"\nsource_type = \"inferred\"\npinned = false\nsubject_ids = []\ngist = \"\"\n+++\nx\n",
+    "+++\nid = \"$id\"\nkind = \"fact\"\nrecorded_at = $stamp\nwritten_by = \"agent\"\nsource_type = \"inferred\"\npinned = false\nsubject_ids = []\ngist = \"   \"\n+++\nx\n",
+    "+++\nid = \"$id\"\nkind = \"skill\"\nrecorded_at = $stamp\nwritten_by = \"agent\"\nsource_type = \"inferred\"\npinned = false\nsubject_ids = []\ntrigger = [\"\"]\n+++\nx\n",
+    "+++\nid = \"$id\"\nkind = \"skill\"\nrecorded_at = $stamp\nwritten_by = \"agent\"\nsource_type = \"inferred\"\npinned = false\nsubject_ids = []\ntrigger = [\"$over_trig\"]\n+++\nx\n",
+    "+++\nid = \"$id\"\nkind = \"narrative\"\nrecorded_at = $stamp\nwritten_by = \"agent\"\nsource_type = \"inferred\"\npinned = false\nsubject_ids = []\nderived_from = [\"not-a-uuid\"]\n+++\nx\n",
+    "+++\nid = \"$id\"\nkind = \"episode\"\nrecorded_at = $stamp\nwritten_by = \"agent\"\nsource_type = \"inferred\"\npinned = false\nsubject_ids = []\naudience_id = \"\"\n+++\nx\n",
+    "+++\nid = \"$id\"\nkind = \"episode\"\nrecorded_at = $stamp\nwritten_by = \"agent\"\nsource_type = \"inferred\"\npinned = false\nsubject_ids = []\naudience_id = \"$over_aud\"\n+++\nx\n",
+    "+++\nid = \"$id\"\nkind = \"episode\"\nrecorded_at = $stamp\nwritten_by = \"agent\"\nsource_type = \"inferred\"\npinned = false\nsubject_ids = []\naudience_id = \"bad\\tctrl\"\n+++\nx\n",
+    "+++\nid = \"$id\"\nkind = \"skill\"\nrecorded_at = $stamp\nwritten_by = \"agent\"\nsource_type = \"inferred\"\npinned = false\nsubject_ids = []\nsuccess_count = 01\n+++\nx\n",
+  ]
+  for bad_doc in bad_p3b_docs {
+    let res: Option<StoredFact> = try parse_fact(bad_doc, id, "scout", stamp)
+    assert res.is_none()
+  }
+
+  // 4. Working-self goal validator bounds (0..=20 non-empty strings, <= 500 chars each)
+  assert valid_working_self_goals([])
+  assert valid_working_self_goals(["ship phase 3b", std.text.repeat("g", 500)])
+  assert !valid_working_self_goals([""])
+  assert !valid_working_self_goals(["   "])
+  assert !valid_working_self_goals([std.text.repeat("g", 501)])
+  let goals_21 = Vec.new<str>()
+  for i in 0..21 { goals_21.push("goal-$i") }
+  assert !valid_working_self_goals(goals_21)
+
+  // 5. Cache v4 digest covers every Phase 3B field and indexes gist terms
+  let fp: Vec<FileStamp> = [FileStamp { name: "$id.md", mtime_sec: 10, mtime_nsec: 20, ctime_sec: 10, ctime_nsec: 20, size: 200, ino: 11 }]
+  let cache = build_cached_index("scout", fp, [parsed.fact])
+  assert cache.version == 4
+  assert cache.postings.lookup("gist").is_some()
+  let enc = encode_cache(cache)
+  assert decode_cache(enc, "scout").is_some()
+  assert decode_cache(enc.replace("Consolidated deployment rollout gist.", "Tampered deployment rollout gist."), "scout").is_none()
+  assert decode_cache(enc.replace("deploy prod", "deploy stag"), "scout").is_none()
+  assert decode_cache(enc.replace("\"success_count\":5", "\"success_count\":6"), "scout").is_none()
+  assert decode_cache(enc.replace("\"failure_count\":2", "\"failure_count\":3"), "scout").is_none()
+  assert decode_cache(enc.replace(ep1, "01938a6e-7c2b-7f3d-9e41-000000000999"), "scout").is_none()
+  assert decode_cache(enc.replace("team:sre-oncall", "team:public"), "scout").is_none()
 }

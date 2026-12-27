@@ -1,7 +1,12 @@
 namespace memd
 
-// Pure human-memory weighting model (FSRS DSR + write-once outcome salience).
+// Pure human-memory weighting model (FSRS DSR + write-once outcome salience)
+// and Phase 3B never-lost, gist, triggers, skill demotion, goal bias, and consolidation planning.
 // Free of host/OS effects so every curve and invariant is VM-testable.
+
+const DEFAULT_FADE_THRESHOLD: f64 = 0.35
+const DEFAULT_MIN_CLUSTER_SIZE: u64 = 2
+const MAX_GIST_SUMMARY_CHARS: u64 = 240
 
 fn valid_outcome_signal(sig: str) -> bool {
   sig == "correction" || sig == "high_stakes" || sig == "surprise" || sig == "confirmation"
@@ -68,7 +73,8 @@ fn weighted_score(relevance: f64, r: f64, salience: f64) -> f64 {
 }
 
 fn valid_use_outcome(outcome: str) -> bool {
-  outcome == "used" || outcome == "confirmed" || outcome == "corrected"
+  outcome == "used" || outcome == "confirmed" || outcome == "corrected" ||
+    outcome == "succeeded" || outcome == "failed"
 }
 
 fn update_stability(stability: f64, elapsed_days: u64, outcome: str) -> f64 fails { store.Invalid } {
@@ -76,14 +82,510 @@ fn update_stability(stability: f64, elapsed_days: u64, outcome: str) -> f64 fail
   let r = retrievability(elapsed_days, s)
   let g = 1.0 + (1.0 + elapsed_days.to_f64()).ln()
   match outcome {
-    "used" => std.f64.min(store.MAX_STABILITY, s * (1.0 + 0.35 * g * (1.2 - 0.5 * r))),
+    "used" | "succeeded" => std.f64.min(store.MAX_STABILITY, s * (1.0 + 0.35 * g * (1.2 - 0.5 * r))),
     "confirmed" => std.f64.min(store.MAX_STABILITY, s * (1.0 + 0.75 * g * (1.3 - 0.4 * r))),
-    "corrected" => std.f64.max(0.5, s * 0.45),
+    "corrected" | "failed" => std.f64.max(0.5, s * 0.45),
     _ => fail store.Invalid {},
   }
 }
 
 fn valid_mechanism_name(name: str) -> bool {
   name == "supersession" || name == "cues" || name == "floor" ||
-    name == "spaced_use" || name == "salience"
+    name == "spaced_use" || name == "salience" ||
+    name == "fade" || name == "triggers" ||
+    name == "consolidation" || name == "working_self"
+}
+
+/// Never-lost fade protection enforced strictly BY RULE, never by DSR weight.
+fn is_never_lost_from_fade(fact: store.Fact) -> bool {
+  fact.pinned || fact.kind == "trait" || fact.kind == "narrative" ||
+    (fact.kind == "intent" && fact.status == "active") || fact.change_note
+}
+
+fn truncate_chars(text: str, max_chars: u64) -> str {
+  if max_chars == 0 { return "" }
+  let total = characters(text)
+  if total <= max_chars { return text.clone() }
+  if max_chars <= 3 {
+    let pos: u64 = 0
+    let count: u64 = 0
+    while pos < text.len() && count < max_chars {
+      pos = pos + std.text.decode_char(text, pos).len
+      count = count + 1
+    }
+    return text[0..pos].clone()
+  }
+  let keep = max_chars - 3
+  let pos: u64 = 0
+  let count: u64 = 0
+  while pos < text.len() && count < keep {
+    pos = pos + std.text.decode_char(text, pos).len
+    count = count + 1
+  }
+  let prefix = text[0..pos].trim()
+  if prefix.is_empty() {
+    "${text[0..pos]}..."
+  } else {
+    "$prefix..."
+  }
+}
+
+fn collapse_ascii_ws(text: str) -> str {
+  let out = ""
+  let in_ws = false
+  for ch in text.chars() {
+    let is_ws = ch == 32 || ch == 9 || ch == 10 || ch == 13
+    if is_ws {
+      if !out.is_empty() { in_ws = true }
+    } else {
+      if in_ws {
+        out.push(" ")
+        in_ws = false
+      }
+      std.text.push_char(mut out, ch)
+    }
+  }
+  out
+}
+
+fn first_sentence_or_clause(text: str) -> str {
+  let first_line = ""
+  for line in text.split("\n") {
+    let trimmed = line.trim()
+    if !trimmed.is_empty() {
+      first_line = collapse_ascii_ws(trimmed)
+      break
+    }
+  }
+  if first_line.is_empty() { return "" }
+  let pos: u64 = 0
+  let seen_chars: u64 = 0
+  while pos < first_line.len() {
+    let dec = std.text.decode_char(first_line, pos)
+    let next = pos + dec.len
+    seen_chars = seen_chars + 1
+    let ch = dec.c
+    if seen_chars >= 1 {
+      if ch == 59 {
+        let candidate = first_line[0..pos].trim()
+        if !candidate.is_empty() { return candidate.clone() }
+      } else if ch == 33 || ch == 63 {
+        return first_line[0..next].trim().clone()
+      } else if ch == 46 {
+        let at_end = next >= first_line.len()
+        let followed_by_space = !at_end && first_line.byte(next) == 32
+        if at_end || followed_by_space {
+          return first_line[0..next].trim().clone()
+        }
+      }
+    }
+    pos = next
+  }
+  first_line
+}
+
+fn summarize_cues_brief(cues: store.Cues, max_chars: u64) -> str {
+  let parts = Vec.new<str>()
+  if !cues.who.is_empty() { parts.push("who=${std.text.join(cues.who, ",")}") }
+  if !cues.where_at.is_empty() { parts.push("where=${std.text.join(cues.where_at, ",")}") }
+  if !cues.task.is_empty() { parts.push("task=${std.text.join(cues.task, ",")}") }
+  if !cues.entities.is_empty() { parts.push("entities=${std.text.join(cues.entities, ",")}") }
+  if !cues.topic.is_empty() { parts.push("topic=${std.text.join(cues.topic, ",")}") }
+  if parts.is_empty() { return "" }
+  let joined = std.text.join(parts, "; ")
+  "[${truncate_chars(joined, max_chars)}]"
+}
+
+/// Deterministic concise gist (<= 240 characters).
+/// For `episode`, summarizes index cues/subjects plus the first sentence/clause; for other kinds, trims the first sentence/clause.
+fn make_gist(fact: store.Fact) -> str {
+  let clause = first_sentence_or_clause(fact.content)
+  let body = if clause.is_empty() { "(${fact.kind})" } else { clause }
+  if fact.kind == "episode" {
+    let cue_tag = summarize_cues_brief(fact.cues, 88)
+    if !cue_tag.is_empty() {
+      return truncate_chars("$cue_tag $body", MAX_GIST_SUMMARY_CHARS)
+    }
+    if !fact.subject_ids.is_empty() {
+      return truncate_chars("[subjects=${fact.subject_ids.len()}] $body", MAX_GIST_SUMMARY_CHARS)
+    }
+  }
+  truncate_chars(body, MAX_GIST_SUMMARY_CHARS)
+}
+
+/// Demote a procedural skill once it has at least 3 failures and strictly more failures than successes.
+fn should_demote_skill(success_count: u64, failure_count: u64) -> bool {
+  failure_count >= 3 && failure_count > success_count
+}
+
+fn collect_input_cue_index(cues: store.Cues, mut exact_vals: Set<str>, mut field_vals: Set<str>, mut cue_toks: Set<str>) {
+  let fields: Vec<str> = ["who", "where", "task", "entities", "topic"]
+  for f_idx in 0..fields.len() {
+    let fname = fields[f_idx]
+    let vals: Vec<str> = match fname {
+      "who" => cues.who,
+      "where" => cues.where_at,
+      "task" => cues.task,
+      "entities" => cues.entities,
+      _ => cues.topic,
+    }
+    for raw in vals {
+      let norm = store.normalize_cue_value(raw)
+      if norm.is_empty() { continue }
+      let _ = exact_vals.insert(norm.clone())
+      let _ = field_vals.insert("$fname:$norm")
+      for tok in store.lexemes(norm, norm.len()) {
+        if characters(tok) >= 2 && !common(tok) {
+          let _ = cue_toks.insert(tok.clone())
+        }
+      }
+    }
+  }
+}
+
+/// Score active prospective `intent` and procedural `skill` records against situation text and cues.
+/// Never fires `demoted`, `superseded`, or `faded` records, and never fires other memory kinds.
+fn trigger_score(fact: store.Fact, situation: str, cues: store.Cues) -> f64 {
+  if fact.status != "active" { return 0.0 }
+  if fact.kind != "intent" && fact.kind != "skill" { return 0.0 }
+  if fact.trigger.is_empty() { return 0.0 }
+
+  let norm_sit = std.text.lower(situation.trim())
+  let sit_toks = Set.new<str>()
+  for tok in store.lexemes(norm_sit, norm_sit.len()) {
+    if characters(tok) >= 2 && !common(tok) {
+      let _ = sit_toks.insert(tok.clone())
+    }
+  }
+  let input_cue_vals = Set.new<str>()
+  let input_field_vals = Set.new<str>()
+  let input_cue_toks = Set.new<str>()
+  collect_input_cue_index(cues, mut input_cue_vals, mut input_field_vals, mut input_cue_toks)
+
+  let score: f64 = 0.0
+  for raw_trig in fact.trigger {
+    let norm_t = store.normalize_cue_value(raw_trig)
+    if norm_t.is_empty() { continue }
+    if (!norm_sit.is_empty() && norm_sit.contains(norm_t)) ||
+        input_cue_vals.contains(norm_t) ||
+        input_field_vals.contains(norm_t) {
+      score = score + 2.0
+      continue
+    }
+    let trig_toks = Vec.new<str>()
+    let seen_tt = Set.new<str>()
+    for tok in store.lexemes(norm_t, norm_t.len()) {
+      if characters(tok) >= 2 && !common(tok) && seen_tt.insert(tok.clone()) {
+        trig_toks.push(tok.clone())
+      }
+    }
+    if !trig_toks.is_empty() {
+      let matched: u64 = 0
+      for tt in trig_toks {
+        if sit_toks.contains(tt) || input_cue_toks.contains(tt) {
+          matched = matched + 1
+        }
+      }
+      if matched == trig_toks.len() {
+        score = score + 1.5
+      } else if trig_toks.len() >= 2 && (matched >= 2 || matched * 2 >= trig_toks.len()) {
+        score = score + (matched.to_f64() / trig_toks.len().to_f64())
+      }
+    }
+  }
+
+  // Structured cue reinforcement on armed triggers
+  let fact_cue_vals = Set.new<str>()
+  let fact_field_vals = Set.new<str>()
+  let unused_toks = Set.new<str>()
+  collect_input_cue_index(fact.cues, mut fact_cue_vals, mut fact_field_vals, mut unused_toks)
+
+  let exact_field_hits: u64 = 0
+  for fv in fact_field_vals.items_view() {
+    if input_field_vals.contains(fv) {
+      exact_field_hits = exact_field_hits + 1
+    }
+  }
+  if exact_field_hits > 0 {
+    score = score + 0.5 * exact_field_hits.to_f64()
+  }
+  if score > 0.0 && !norm_sit.is_empty() {
+    let sit_cue_hits: u64 = 0
+    for cv in fact_cue_vals.items_view() {
+      if norm_sit.contains(cv) {
+        sit_cue_hits = sit_cue_hits + 1
+      }
+    }
+    if sit_cue_hits > 0 {
+      score = score + 0.25 * sit_cue_hits.to_f64()
+    }
+  }
+  score
+}
+
+fn collect_goal_fact_tokens(fact: store.Fact, mut out: Set<str>) {
+  for tok in store.lexemes(fact.content, fact.content.len()) {
+    if characters(tok) >= 3 && !common(tok) {
+      let _ = out.insert(tok.clone())
+    }
+  }
+  if fact.gist is .Some(g) {
+    for tok in store.lexemes(g, g.len()) {
+      if characters(tok) >= 3 && !common(tok) {
+        let _ = out.insert(tok.clone())
+      }
+    }
+  }
+  let cue_lists: Vec<Vec<str>> = [
+    fact.cues.who.clone(),
+    fact.cues.where_at.clone(),
+    fact.cues.task.clone(),
+    fact.cues.entities.clone(),
+    fact.cues.topic.clone(),
+  ]
+  for list in cue_lists {
+    for raw in list {
+      for tok in store.lexemes(raw, raw.len()) {
+        if characters(tok) >= 3 && !common(tok) {
+          let _ = out.insert(tok.clone())
+        }
+      }
+    }
+  }
+}
+
+/// Bounded ranking multiplier in `[1.0, 1.45]` based on lexical overlap between active goals and `fact.content` + `fact.cues`.
+fn goal_bias_multiplier(fact: store.Fact, goals: Vec<str>) -> f64 {
+  if goals.is_empty() { return 1.0 }
+  let goal_toks = Vec.new<str>()
+  let seen_g = Set.new<str>()
+  for g in goals {
+    for tok in store.lexemes(g, g.len()) {
+      if characters(tok) >= 3 && !common(tok) && seen_g.insert(tok.clone()) {
+        goal_toks.push(tok.clone())
+      }
+    }
+  }
+  if goal_toks.is_empty() { return 1.0 }
+  let fact_toks = Set.new<str>()
+  collect_goal_fact_tokens(fact, mut fact_toks)
+  let matched: u64 = 0
+  for gt in goal_toks {
+    if fact_toks.contains(gt) {
+      matched = matched + 1
+    }
+  }
+  if matched == 0 { return 1.0 }
+  let coverage = matched.to_f64() / goal_toks.len().to_f64()
+  let density = std.f64.min(1.0, matched.to_f64() / 3.0)
+  let blend = 0.6 * coverage + 0.4 * density
+  std.f64.clamp(1.0 + 0.45 * blend, 1.0, 1.45)
+}
+
+fn merge_goal_lists(req_goals: Vec<str>, persisted_goals: Vec<str>) -> Vec<str> {
+  let out = Vec.new<str>()
+  let seen = Set.new<str>()
+  for g in req_goals {
+    let norm = std.text.lower(g.trim())
+    if !norm.is_empty() && seen.insert(move norm) {
+      out.push(g.clone())
+    }
+  }
+  for g in persisted_goals {
+    let norm = std.text.lower(g.trim())
+    if !norm.is_empty() && seen.insert(move norm) {
+      out.push(g.clone())
+    }
+  }
+  out
+}
+
+struct ConsolidatedPlan {
+  mind: str,
+  kind: str,
+  content: str,
+  cues: store.Cues,
+  subject_ids: Vec<str>,
+  channel_id: Option<str>,
+  derived_from: Vec<str>,
+  audience_id: Option<str>,
+}
+
+fn audience_partition_key(mind: str, audience_id: Option<str>) -> str {
+  match audience_id {
+    .None => "$mind\n0",
+    .Some(aud) => "$mind\n1\n$aud",
+  }
+}
+
+fn episode_anchor_keys(ep: store.Fact) -> Vec<str> {
+  let out = Vec.new<str>()
+  let seen = Set.new<str>()
+  for v in ep.cues.who {
+    let norm = store.normalize_cue_value(v)
+    if !norm.is_empty() && seen.insert("who:$norm") { out.push("who:$norm") }
+  }
+  for v in ep.cues.where_at {
+    let norm = store.normalize_cue_value(v)
+    if !norm.is_empty() && seen.insert("where:$norm") { out.push("where:$norm") }
+  }
+  for v in ep.cues.task {
+    let norm = store.normalize_cue_value(v)
+    if !norm.is_empty() && seen.insert("task:$norm") { out.push("task:$norm") }
+  }
+  for v in ep.cues.entities {
+    let norm = store.normalize_cue_value(v)
+    if !norm.is_empty() && seen.insert("entities:$norm") { out.push("entities:$norm") }
+  }
+  for v in ep.cues.topic {
+    let norm = store.normalize_cue_value(v)
+    if !norm.is_empty() && seen.insert("topic:$norm") { out.push("topic:$norm") }
+  }
+  for sub in ep.subject_ids {
+    if seen.insert("subject:$sub") { out.push("subject:$sub") }
+  }
+  out
+}
+
+/// Pure per-mind, per-audience episode clustering and consolidation planner.
+/// Strictly isolates records across minds and across `audience_id` values, and skips already-consolidated episode sets.
+fn plan_consolidations(records: Vec<store.Fact>, min_cluster_size: u64) -> Vec<ConsolidatedPlan> {
+  let eff_min: u64 = if min_cluster_size < 2 { 2 } else { min_cluster_size }
+  let existing_lineages = Set.new<str>()
+  for r in records {
+    if !r.derived_from.is_empty() {
+      let sorted_df = r.derived_from.clone()
+      sorted_df.sort_by(|a, b| std.text.cmp(a, b))
+      let pkey = audience_partition_key(r.mind, r.audience_id)
+      let _ = existing_lineages.insert("$pkey\n${std.text.join(sorted_df, ",")}")
+    }
+  }
+
+  let buckets = Map.new<str, Vec<store.Fact>>()
+  for r in records {
+    if r.kind == "episode" && r.status != "superseded" && r.status != "demoted" {
+      let pkey = audience_partition_key(r.mind, r.audience_id)
+      buckets.push_entry(pkey, r.clone())
+    }
+  }
+
+  let pkeys = Vec.new<str>()
+  for k in buckets.keys_view() { pkeys.push(k.clone()) }
+  pkeys.sort_by(|a, b| std.text.cmp(a, b))
+
+  let plans = Vec.new<ConsolidatedPlan>()
+  for pkey in pkeys {
+    let .Some(eps_raw) = buckets.lookup(pkey) else { continue }
+    if eps_raw.len() < eff_min { continue }
+    let eps = eps_raw.clone()
+    eps.sort_by(|a, b| std.text.cmp(a.id, b.id))
+
+    let m = eps.len()
+    let anchors_by_ep = Vec.new<Vec<str>>()
+    let anchor_to_eps = Map.new<str, Vec<u64>>()
+    for idx in 0..m {
+      let akeys = episode_anchor_keys(eps[idx])
+      for ak in akeys {
+        anchor_to_eps.push_entry(ak.clone(), idx)
+      }
+      anchors_by_ep.push(move akeys)
+    }
+
+    let visited = Vec.filled<bool>(m, false)
+    for start in 0..m {
+      if visited[start] || anchors_by_ep[start].is_empty() { continue }
+      visited[start] = true
+      let comp = Vec.new<u64>()
+      let queue = Vec.new<u64>()
+      queue.push(start)
+      let q_head: u64 = 0
+      let seen_anchors = Set.new<str>()
+      while q_head < queue.len() {
+        let cur = queue[q_head]
+        q_head = q_head + 1
+        comp.push(cur)
+        for ak in anchors_by_ep[cur] {
+          if !seen_anchors.insert(ak.clone()) { continue }
+          let neighbors = anchor_to_eps.lookup(ak) ?? Vec.new<u64>()
+          for nb in neighbors {
+            if !visited[nb] {
+              visited[nb] = true
+              queue.push(nb)
+            }
+          }
+        }
+      }
+
+      if comp.len() < eff_min { continue }
+      let cluster_eps = Vec.new<store.Fact>()
+      for idx in comp { cluster_eps.push(eps[idx].clone()) }
+
+      if cluster_eps.len() > store.MAX_DERIVED_FROM {
+        cluster_eps.sort_by(|a, b| {
+          let tc = std.text.cmp(b.recorded_at, a.recorded_at)
+          if tc != .Equal { tc } else { std.text.cmp(b.id, a.id) }
+        })
+        let capped = Vec.new<store.Fact>()
+        for k in 0..store.MAX_DERIVED_FROM { capped.push(cluster_eps[k].clone()) }
+        cluster_eps = move capped
+      }
+
+      let sorted_ids = Vec.new<str>()
+      for ep in cluster_eps { sorted_ids.push(ep.id.clone()) }
+      sorted_ids.sort_by(|a, b| std.text.cmp(a, b))
+
+      let mind = cluster_eps[0].mind.clone()
+      let audience_id = cluster_eps[0].audience_id.clone()
+      let lineage_id = "$pkey\n${std.text.join(sorted_ids, ",")}"
+      if !existing_lineages.insert(lineage_id) { continue }
+
+      cluster_eps.sort_by(|a, b| {
+        let tc = std.text.cmp(a.recorded_at, b.recorded_at)
+        if tc != .Equal { tc } else { std.text.cmp(a.id, b.id) }
+      })
+
+      let merged_cues = store.Cues {}
+      let merged_subs = Vec.new<str>()
+      let seen_subs = Set.new<str>()
+      let common_channel = cluster_eps[0].channel_id.clone()
+      let clauses = Vec.new<str>()
+      for ep in cluster_eps {
+        merged_cues = store.merge_cues(merged_cues, ep.cues)
+        for sub in ep.subject_ids {
+          if merged_subs.len() < 50 && seen_subs.insert(sub.clone()) {
+            merged_subs.push(sub.clone())
+          }
+        }
+        if common_channel != ep.channel_id {
+          common_channel = .None
+        }
+        let cl = first_sentence_or_clause(ep.content)
+        if !cl.is_empty() {
+          clauses.push(truncate_chars(cl, 160))
+        }
+      }
+
+      let kind = if cluster_eps.len() >= 3 { "narrative" } else { "belief" }
+      let cue_tag = summarize_cues_brief(merged_cues, 96)
+      let tag_part = if cue_tag.is_empty() { "" } else { " $cue_tag" }
+      let summary_body = if clauses.is_empty() {
+        "Consolidated ${cluster_eps.len()} episodes$tag_part."
+      } else {
+        "Consolidated from ${cluster_eps.len()} episodes$tag_part: ${std.text.join(clauses, "; ")}"
+      }
+      let content = truncate_chars(summary_body, 4000)
+
+      plans.push(ConsolidatedPlan {
+        mind,
+        kind,
+        content,
+        cues: merged_cues,
+        subject_ids: merged_subs,
+        channel_id: common_channel,
+        derived_from: sorted_ids,
+        audience_id,
+      })
+    }
+  }
+  plans
 }

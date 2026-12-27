@@ -50,8 +50,12 @@ fn unsupported() -> Reply { error(501, "unsupported", "This operation is unavail
 
 fn operation(r: Request) -> str {
   if r.method == "POST" && r.path == "/v1/prime" { return "prime_with_person" }
+  if r.method == "POST" && r.path == "/v1/triggers" { return "prime_with_person" }
   if r.method == "POST" && r.path == "/v1/memories" { return "remember" }
   if r.method == "GET" && r.path == "/v1/memories" { return "list" }
+  if r.method == "GET" && r.path == "/v1/working-self" { return "list" }
+  if r.method == "POST" && r.path == "/v1/working-self" { return "edit" }
+  if r.method == "POST" && r.path == "/v1/dream" { return "edit" }
   if r.method == "GET" && r.path == "/v1/export" { return "export" }
   if r.method == "POST" && r.path == "/v1/import" { return "import" }
   if r.method == "GET" && r.path == "/v1/clock" { return "clock_read" }
@@ -278,6 +282,100 @@ fn decode_disable_mechanisms(cursor: std.json.Cursor, mut opts: SearchOptions) -
   true
 }
 
+fn decode_triggers(cursor: std.json.Cursor) -> Option<Vec<str>> fails { std.json.Bad } {
+  if cursor.kind()? != .Array { return .None }
+  let items = cursor
+  let out = Vec.new<str>()
+  loop {
+    let .Some(item) = items.next_elem()? else { break }
+    if out.len() >= store.MAX_TRIGGER_ITEMS { return .None }
+    let s_opt: Option<str> = try item.as_str()
+    let .Some(s) = s_opt else { return .None }
+    out.push(s)
+  }
+  if !store.valid_trigger_list(out) { return .None }
+  .Some(out)
+}
+
+fn decode_goals(cursor: std.json.Cursor) -> Option<Vec<str>> fails { std.json.Bad } {
+  if cursor.kind()? != .Array { return .None }
+  let items = cursor
+  let out = Vec.new<str>()
+  loop {
+    let .Some(item) = items.next_elem()? else { break }
+    if out.len() >= store.MAX_WORKING_SELF_GOALS { return .None }
+    let s_opt: Option<str> = try item.as_str()
+    let .Some(s) = s_opt else { return .None }
+    out.push(s)
+  }
+  if !store.valid_working_self_goals(out) { return .None }
+  .Some(out)
+}
+
+struct DreamResult {
+  faded_ids: Vec<str>,
+  consolidated_ids: Vec<str>,
+  skipped_protected: u64,
+  active_day: u64,
+}
+
+fn dream_mind(
+    db: store.Store,
+    state: str,
+    agent: str,
+    fade_threshold: f64,
+    min_cluster_size: u64) -> DreamResult
+    needs { std.os.Libc, std.sys.Clock, std.sys.Random }
+    fails { store.Invalid, store.Conflict, std.os.Errno } {
+  let records = db.list_strict(agent)?
+  let active_day = store.read_active_day(state, agent)?
+  let faded_ids = Vec.new<str>()
+  let skipped_protected: u64 = 0
+
+  let by_id = records.clone()
+  by_id.sort_by(|a, b| std.text.cmp(a.id, b.id))
+  for fact in by_id {
+    if fact.status != "active" { continue }
+    if is_never_lost_from_fade(fact) {
+      skipped_protected = skipped_protected + 1
+      continue
+    }
+    let elapsed = elapsed_active_days(active_day, fact.last_reviewed_day)
+    if retrievability(elapsed, fact.stability) < fade_threshold {
+      let gist = make_gist(fact)
+      try {
+        let _ = db.fade_record(agent, fact.id, gist)?
+      } catch {
+        store.Missing {} => fail store.Invalid {},
+        _ => ?,
+      }
+      faded_ids.push(fact.id.clone())
+    }
+  }
+
+  let post_fade = db.list_strict(agent)?
+  let plans = plan_consolidations(post_fade, min_cluster_size)
+  let consolidated_ids = Vec.new<str>()
+  for plan in move plans {
+    let cid = db.remember_record(agent, store.NewRecord {
+      content: plan.content,
+      kind: plan.kind,
+      channel_id: plan.channel_id,
+      subject_ids: plan.subject_ids,
+      source_type: "consolidated",
+      salience: 0.0,
+      stability: 1.0,
+      last_reviewed_day: active_day,
+      cues: plan.cues,
+      derived_from: plan.derived_from,
+      audience_id: plan.audience_id,
+    })?
+    consolidated_ids.push(cid)
+  }
+
+  DreamResult { faded_ids, consolidated_ids, skipped_protected, active_day }
+}
+
 fn parse_include_weights_param(query: Vec<Parameter>) -> Option<bool> {
   let include_weights = false
   for param in query {
@@ -293,7 +391,8 @@ fn parse_include_weights_param(query: Vec<Parameter>) -> Option<bool> {
 fn route(db: store.Store, r: Request, call: str, state: str, cache_dir: str) -> Reply
     needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random }
     fails { store.Invalid, std.json.Bad, std.os.Errno, std.sys.IoError, std.Malformed } {
-  let bytes = std.bytes.of_str(r.body)
+  let effective_body = if r.path == "/v1/dream" && r.body.trim().is_empty() { "{}" } else { r.body.clone() }
+  let bytes = std.bytes.of_str(effective_body)
   if r.method == "POST" || r.method == "PATCH" {
     let _ = std.json.decode_value_bytes(bytes, 64)?
   }
@@ -301,6 +400,135 @@ fn route(db: store.Store, r: Request, call: str, state: str, cache_dir: str) -> 
   if call == "clock_read" {
     let active_day = store.read_active_day(state, r.agent)?
     return Reply { status: 200, body: "{\"active_day\":$active_day}" }
+  }
+  if call == "list" && r.path == "/v1/working-self" {
+    let goals = store.read_working_self(state, r.agent)?
+    return Reply {
+      status: 200,
+      body: "{\"agent\":${std.json.encode(r.agent)},\"goals\":${std.json.encode(goals)}}",
+    }
+  }
+  if call == "edit" && r.path == "/v1/working-self" {
+    if obj.kind()? != .Object { return bad("The body must be a JSON object.") }
+    if !no_duplicate_keys(obj, 0)? { return bad("Duplicate key in JSON object.") }
+    if !only_fields(obj, ["goals"])? {
+      return bad("Working self accepts only `goals`.")
+    }
+    let .Some(gc) = obj.get_field("goals")? else {
+      return bad("`goals` must be a list of 0 to 20 non-empty strings of at most 500 characters each.")
+    }
+    let .Some(goals) = decode_goals(gc)? else {
+      return bad("`goals` must be a list of 0 to 20 non-empty strings of at most 500 characters each.")
+    }
+    db.preflight_mind(r.agent)?
+    let saved = store.write_working_self(state, r.agent, goals)?
+    return Reply {
+      status: 200,
+      body: "{\"agent\":${std.json.encode(r.agent)},\"goals\":${std.json.encode(saved)}}",
+    }
+  }
+  if call == "edit" && r.path == "/v1/dream" {
+    if obj.kind()? != .Object { return bad("The body must be a JSON object.") }
+    if !no_duplicate_keys(obj, 0)? { return bad("Duplicate key in JSON object.") }
+    if !only_fields(obj, ["fade_threshold", "min_cluster_size"])? {
+      return bad("Dream accepts only `fade_threshold` and `min_cluster_size`.")
+    }
+    let fade_threshold = DEFAULT_FADE_THRESHOLD
+    if obj.get_field("fade_threshold")? is .Some(ftc) {
+      let ft_opt: Option<f64> = try ftc.as_f64()
+      let .Some(ft) = ft_opt else {
+        return bad("`fade_threshold` must be a number from 0.01 to 0.99.")
+      }
+      if !std.f64.is_finite(ft) || ft < 0.01 || ft > 0.99 {
+        return bad("`fade_threshold` must be a number from 0.01 to 0.99.")
+      }
+      fade_threshold = ft
+    }
+    let min_cluster_size = DEFAULT_MIN_CLUSTER_SIZE
+    if obj.get_field("min_cluster_size")? is .Some(mcsc) {
+      let mcs_opt: Option<u64> = try mcsc.as_u64()
+      let .Some(mcs) = mcs_opt else {
+        return bad("`min_cluster_size` must be an integer from 2 to 20.")
+      }
+      if mcs < 2 || mcs > 20 {
+        return bad("`min_cluster_size` must be an integer from 2 to 20.")
+      }
+      min_cluster_size = mcs
+    }
+    return try {
+      let res = dream_mind(db, state, r.agent, fade_threshold, min_cluster_size)?
+      let body = "{\"faded_ids\":${std.json.encode(res.faded_ids)}"
+      body.push(",\"consolidated_ids\":${std.json.encode(res.consolidated_ids)}")
+      body.push(",\"skipped_protected\":${res.skipped_protected}")
+      body.push(",\"active_day\":${res.active_day}}")
+      Reply { status: 200, body }
+    } catch {
+      store.Conflict {} => error(409, "conflict", "Resolve duplicate files in this mind before dreaming."),
+      _ => ?,
+    }
+  }
+  if call == "prime_with_person" && r.path == "/v1/triggers" {
+    if obj.kind()? != .Object { return bad("The body must be a JSON object.") }
+    if !no_duplicate_keys(obj, 0)? { return bad("Duplicate key in JSON object.") }
+    if !only_fields(obj, ["situation", "cues", "limit"])? {
+      return bad("Triggers accepts only `situation`, `cues` and `limit`.")
+    }
+    let situation = ""
+    if obj.get_field("situation")? is .Some(sc) {
+      let s_opt: Option<str> = try sc.as_str()
+      let .Some(s_str) = s_opt else {
+        return bad("`situation` must be a string of 1 to 20000 characters.")
+      }
+      situation = s_str
+    }
+    if !valid_content(situation) {
+      return bad("`situation` must be a string of 1 to 20000 characters.")
+    }
+    let cues = store.Cues {}
+    if obj.get_field("cues")? is .Some(cuc) {
+      let .Some(decoded_cues) = decode_cues(cuc)? else {
+        return bad("`cues` must be an object with optional `who`, `where`, `task`, `entities`, `topic` string arrays.")
+      }
+      cues = decoded_cues
+    }
+    let limit: u64 = 10
+    if obj.get_field("limit")? is .Some(lc) {
+      let lim_opt: Option<u64> = try lc.as_u64()
+      let .Some(lim) = lim_opt else {
+        return bad("`limit` must be an integer from 1 to 50.")
+      }
+      if lim < 1 || lim > 50 {
+        return bad("`limit` must be an integer from 1 to 50.")
+      }
+      limit = lim
+    }
+    let active_day = store.read_active_day(state, r.agent)?
+    let cached_idx = db.load_index(r.agent, cache_dir)?
+    let hits = Vec.new<ScoredTriggerRow>()
+    for i in 0..cached_idx.records.len() {
+      let m = cached_idx.records[i]
+      let ts = trigger_score(m, situation, cues)
+      if ts > 0.0 {
+        let r_val = effective_retrievability(m, active_day, false, false)
+        let r_score = rank_multiplier(r_val, m.salience)
+        hits.push(ScoredTriggerRow { row: i, trig: ts, rank: r_score })
+      }
+    }
+    hits.sort_by(|a, b| {
+      if a.trig > b.trig { .Less }
+      else if a.trig < b.trig { .Greater }
+      else if a.rank > b.rank { .Less }
+      else if a.rank < b.rank { .Greater }
+      else if a.row < b.row { .Less }
+      else if a.row > b.row { .Greater }
+      else { .Equal }
+    })
+    let count = std.num.min(limit, hits.len())
+    let fired_items = Vec.new<str>()
+    for k in 0..count {
+      fired_items.push(store.encode_fact_wire(cached_idx.records[hits[k].row], false))
+    }
+    return Reply { status: 200, body: "{\"fired\":[${std.text.join(fired_items, ",")}]}" }
   }
   if call == "edit" && r.path == "/v1/clock/advance" {
     if obj.kind()? != .Object { return bad("The body must be a JSON object.") }
@@ -342,7 +570,7 @@ fn route(db: store.Store, r: Request, call: str, state: str, cache_dir: str) -> 
   }
   if call == "remember" {
     if obj.kind()? != .Object { return bad("The body must be a JSON object.") }
-    if !only_fields(obj, ["kind", "content", "channel_id", "subject_ids", "valid_to", "source_type", "payload", "cues", "outcome_signals"])? {
+    if !only_fields(obj, ["kind", "content", "channel_id", "subject_ids", "valid_to", "source_type", "payload", "cues", "outcome_signals", "trigger", "derived_from", "audience_id"])? {
       return bad("Unknown field in memory record.")
     }
     let kind = ""
@@ -410,13 +638,50 @@ fn route(db: store.Store, r: Request, call: str, state: str, cache_dir: str) -> 
       }
       salience = compute_salience(signals)?
     }
+    let trigger = Vec.new<str>()
+    if obj.get_field("trigger")? is .Some(trc) {
+      let .Some(decoded_trig) = decode_triggers(trc)? else {
+        return bad("`trigger` must be a list of up to 32 non-empty strings of at most 256 characters each.")
+      }
+      trigger = decoded_trig
+    }
+    let derived_from = Vec.new<str>()
+    if obj.get_field("derived_from")? is .Some(dfc) {
+      let .Some(decoded_df) = decode_subjects(dfc)? else {
+        return bad("`derived_from` must be a list of up to 50 UUIDs.")
+      }
+      derived_from = decoded_df
+    }
+    let audience_id: Option<str> = .None
+    if obj.opt_field("audience_id")? is .Some(ac) {
+      let a_opt: Option<str> = try ac.as_str()
+      let .Some(a_str) = a_opt else {
+        return bad("`audience_id` must be a printable non-empty string of at most 128 characters.")
+      }
+      if !store.valid_audience_id(a_str) {
+        return bad("`audience_id` must be a printable non-empty string of at most 128 characters.")
+      }
+      audience_id = .Some(a_str)
+    }
     let stability = initial_stability(salience)
     db.preflight_mind(r.agent)?
+    for ep_id in derived_from {
+      let ep_opt: Option<store.Fact> = try { .Some(db.read(r.agent, ep_id)?) } catch {
+        store.Missing {} => .None,
+        _ => ?,
+      }
+      let .Some(ep) = ep_opt else {
+        return bad("Every `derived_from` id must reference an existing `episode` in this mind.")
+      }
+      if ep.kind != "episode" || ep.audience_id != audience_id {
+        return bad("Every `derived_from` id must reference an episode in this mind and audience.")
+      }
+    }
     let active_day = store.touch_active_day(state, r.agent, store.utc_day_from_ns(std.time.wall_ns()))?
     let last_reviewed_day: u64 = if active_day > 0 || salience > 0.0 { active_day } else { 0 }
     let rec = store.NewRecord {
       content, kind, channel_id, subject_ids, valid_to, source_type, payload,
-      salience, stability, last_reviewed_day, cues,
+      salience, stability, last_reviewed_day, cues, trigger, derived_from, audience_id,
     }
     let id = db.remember_record(r.agent, rec)?
     return Reply { status: 201, body: "{\"id\":\"$id\"}" }
@@ -449,10 +714,17 @@ fn route(db: store.Store, r: Request, call: str, state: str, cache_dir: str) -> 
       }
       event_cues = decoded_cues
     }
+    let req_goals = Vec.new<str>()
+    if obj.get_field("goals")? is .Some(gc) {
+      let .Some(parsed_goals) = decode_goals(gc)? else {
+        return bad("`goals` must be a list of 0 to 20 non-empty strings of at most 500 characters each.")
+      }
+      req_goals = parsed_goals
+    }
     let opts = SearchOptions {}
     if obj.get_field("disable_mechanisms")? is .Some(dm) {
       if !decode_disable_mechanisms(dm, mut opts)? {
-        return bad("`disable_mechanisms` must be a list of known mechanisms (supersession, cues, floor, spaced_use, salience).")
+        return bad("`disable_mechanisms` must be a list of known mechanisms (supersession, cues, floor, spaced_use, salience, fade, triggers, consolidation, working_self).")
       }
     }
     let cached = try { obj.opt_str("standing_hash")? ?? "" } catch {
@@ -473,10 +745,16 @@ fn route(db: store.Store, r: Request, call: str, state: str, cache_dir: str) -> 
         }
       }
     }
+    let persisted_goals = store.read_working_self(state, r.agent)?
+    let effective_goals = if opts.disable_working_self {
+      Vec.new<str>()
+    } else {
+      merge_goal_lists(req_goals, persisted_goals)
+    }
     let cached_idx = db.load_index(r.agent, cache_dir)?
     let active_day = store.touch_active_day(state, r.agent, store.utc_day_from_ns(std.time.wall_ns()))?
     let index = index_from_cached_with_options(move cached_idx, opts)
-    return Reply { status: 200, body: prime(index, text, event_cues, active_day, opts, standing, limit, cached, state, r.agent)? }
+    return Reply { status: 200, body: prime(index, text, event_cues, effective_goals, active_day, opts, standing, limit, cached, state, r.agent)? }
   }
 
   let is_supersede = call == "edit" && r.path.ends_with("/supersede")
@@ -531,7 +809,7 @@ fn route(db: store.Store, r: Request, call: str, state: str, cache_dir: str) -> 
 
   if is_supersede {
     if obj.kind()? != .Object { return bad("The body must be a JSON object.") }
-    if !only_fields(obj, ["content", "reason", "kind", "cues", "outcome_signals", "channel_id", "subject_ids", "valid_to", "source_type", "payload"])? {
+    if !only_fields(obj, ["content", "reason", "kind", "cues", "outcome_signals", "channel_id", "subject_ids", "valid_to", "source_type", "payload", "trigger", "audience_id"])? {
       return bad("Unknown field in supersede request.")
     }
     let content = ""
@@ -608,13 +886,35 @@ fn route(db: store.Store, r: Request, call: str, state: str, cache_dir: str) -> 
       }
       salience = compute_salience(signals)?
     }
+    let trigger = Vec.new<str>()
+    if obj.get_field("trigger")? is .Some(trc) {
+      let .Some(decoded_trig) = decode_triggers(trc)? else {
+        return bad("`trigger` must be a list of up to 32 non-empty strings of at most 256 characters each.")
+      }
+      trigger = decoded_trig
+    }
+    let audience_id: Option<str> = .None
+    if obj.opt_field("audience_id")? is .Some(ac) {
+      let a_opt: Option<str> = try ac.as_str()
+      let .Some(a_str) = a_opt else {
+        return bad("`audience_id` must be a printable non-empty string of at most 128 characters.")
+      }
+      if !store.valid_audience_id(a_str) {
+        return bad("`audience_id` must be a printable non-empty string of at most 128 characters.")
+      }
+      audience_id = .Some(a_str)
+    }
     let stability = initial_stability(salience)
     return try {
-      let _ = db.read_for_active_mutation(r.agent, id)?
+      let prior = db.read_for_active_mutation(r.agent, id)?
+      if audience_id.is_some() && audience_id != prior.audience_id {
+        return bad("A replacement must keep the original audience.")
+      }
+      if obj.get_field("trigger")?.is_none() { trigger = prior.trigger.clone() }
       let active_day = store.touch_active_day(state, r.agent, store.utc_day_from_ns(std.time.wall_ns()))?
       let res = db.supersede(r.agent, id, store.SupersedeInput {
         content, reason, kind: kind_opt, cues, salience, stability, active_day,
-        channel_id, subject_ids, valid_to, source_type, payload,
+        channel_id, subject_ids, valid_to, source_type, payload, trigger, audience_id,
       })?
       let body = "{\"id\":${std.json.encode(res.id)}"
       body.push(",\"superseded_id\":${std.json.encode(res.superseded_id)}")
@@ -636,25 +936,32 @@ fn route(db: store.Store, r: Request, call: str, state: str, cache_dir: str) -> 
       return bad("Use request accepts only `outcome`.")
     }
     let .Some(oc) = obj.get_field("outcome")? else {
-      return bad("`outcome` must be used, confirmed or corrected.")
+      return bad("`outcome` must be used, confirmed, corrected, succeeded or failed.")
     }
     let o_opt: Option<str> = try oc.as_str()
     let .Some(outcome) = o_opt else {
-      return bad("`outcome` must be used, confirmed or corrected.")
+      return bad("`outcome` must be used, confirmed, corrected, succeeded or failed.")
     }
     if !valid_use_outcome(outcome) {
-      return bad("`outcome` must be used, confirmed or corrected.")
+      return bad("`outcome` must be used, confirmed, corrected, succeeded or failed.")
     }
     return try {
-      let cur = db.read_for_active_mutation(r.agent, id)?
+      let cur = db.read_for_use(r.agent, id)?
       let active_day = store.touch_active_day(state, r.agent, store.utc_day_from_ns(std.time.wall_ns()))?
       let elapsed = elapsed_active_days(active_day, cur.last_reviewed_day)
       let next_stability = update_stability(cur.stability, elapsed, outcome)?
-      let updated = db.record_use(r.agent, id, next_stability, active_day)?
+      let is_skill = cur.kind == "skill"
+      let inc_success = is_skill && outcome == "succeeded"
+      let inc_failure = is_skill && (outcome == "failed" || outcome == "corrected")
+      let next_succ = if inc_success && cur.success_count < store.MAX_U64 { cur.success_count + 1 } else { cur.success_count }
+      let next_fail = if inc_failure && cur.failure_count < store.MAX_U64 { cur.failure_count + 1 } else { cur.failure_count }
+      let demote = is_skill && should_demote_skill(next_succ, next_fail)
+      let updated = db.record_use_with_skill(r.agent, id, next_stability, active_day, inc_success, inc_failure, demote)?
       Reply { status: 200, body: store.encode_fact_wire(updated, true) }
     } catch {
       store.Missing {} => error(404, "not_found", "No memory has that id in this mind."),
       store.AlreadySuperseded {} => error(409, "conflict", "Superseded memory $id cannot be strengthened."),
+      store.AlreadyDemoted {} => error(409, "conflict", "Demoted skill $id cannot be used."),
       store.Conflict {} => error(409, "conflict", "Resolve duplicate files for memory $id before updating it."),
       _ => ?,
     }
@@ -662,7 +969,7 @@ fn route(db: store.Store, r: Request, call: str, state: str, cache_dir: str) -> 
 
   // edit (PATCH /v1/memories/<id>)
   if obj.kind()? != .Object { return bad("The body must be a JSON object.") }
-  if !only_fields(obj, ["content", "kind", "channel_id", "subject_ids", "valid_to", "source_type", "payload", "cues"])? {
+  if !only_fields(obj, ["content", "kind", "channel_id", "subject_ids", "valid_to", "source_type", "payload", "cues", "trigger", "audience_id"])? {
     return bad("Unknown field in patch.")
   }
   let any_field = false
@@ -732,6 +1039,28 @@ fn route(db: store.Store, r: Request, call: str, state: str, cache_dir: str) -> 
       return bad("`cues` must be an object with optional `who`, `where`, `task`, `entities`, `topic` string arrays.")
     }
     patch.cues = .Some(decoded_cues)
+  }
+  if obj.get_field("trigger")? is .Some(trc) {
+    any_field = true
+    let .Some(decoded_trig) = decode_triggers(trc)? else {
+      return bad("`trigger` must be a list of up to 32 non-empty strings of at most 256 characters each.")
+    }
+    patch.trigger = .Some(decoded_trig)
+  }
+  if obj.get_field("audience_id")? is .Some(ac) {
+    any_field = true
+    if ac.kind()? == .Null {
+      patch.audience_id = .Clear
+    } else {
+      let a_opt: Option<str> = try ac.as_str()
+      let .Some(a_str) = a_opt else {
+        return bad("`audience_id` must be a printable non-empty string of at most 128 characters or null.")
+      }
+      if !store.valid_audience_id(a_str) {
+        return bad("`audience_id` must be a printable non-empty string of at most 128 characters or null.")
+      }
+      patch.audience_id = .Set { value: a_str }
+    }
   }
   if !any_field { return bad("Patch must include at least one field.") }
   try {

@@ -5,8 +5,8 @@ Open MCP lets any Model Context Protocol client (such as Claude, OpenCode, or an
 ## Sub-features
 
 - `mcp-handshake` negotiates `initialize` (`2025-06-18`, `2025-03-26`, or `2024-11-05`), ignores `notifications/initialized`, and answers `ping`.
-- `mcp-discovery` advertises all ten `memory_*` tools (`memory_capabilities`, `memory_remember`, `memory_read`, `memory_edit`, `memory_pin`, `memory_forget`, `memory_recall`, `memory_prime`, `memory_supersede`, `memory_use`) via `tools/list` and `memd://capabilities` via `resources/list` and `resources/read`.
-- `mcp-crud-and-prime` invokes `memory_remember`, `memory_read`, `memory_edit`, `memory_pin`, `memory_recall`, `memory_prime`, `memory_supersede`, `memory_use`, and `memory_forget` through the live daemon socket.
+- `mcp-discovery` advertises all thirteen `memory_*` tools (`memory_capabilities`, `memory_remember`, `memory_read`, `memory_edit`, `memory_pin`, `memory_forget`, `memory_recall`, `memory_prime`, `memory_supersede`, `memory_use`, `memory_triggers`, `memory_dream`, `memory_working_self`) via `tools/list` and `memd://capabilities` via `resources/list` and `resources/read`.
+- `mcp-crud-and-prime` invokes `memory_remember`, `memory_read`, `memory_edit`, `memory_pin`, `memory_recall`, `memory_prime`, `memory_supersede`, `memory_use`, `memory_triggers`, `memory_dream`, `memory_working_self`, and `memory_forget` through the live daemon socket.
 - `mcp-credentials-file` authenticates with a `0600` `BOTD_MEM_SOCKET_CREDENTIALS` file and rejects lax permissions.
 - `mcp-live-revocation` returns `isError: true` and preserves disk files when grants are revoked in `access.json`.
 

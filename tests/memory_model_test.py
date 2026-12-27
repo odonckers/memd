@@ -56,6 +56,12 @@ PHASE3_KEYS = V1_KEYS | {
     "superseded_by",
     "change_reason",
     "change_note",
+    "gist",
+    "trigger",
+    "success_count",
+    "failure_count",
+    "derived_from",
+    "audience_id",
 }
 
 

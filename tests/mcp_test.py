@@ -23,6 +23,9 @@ EXPECTED_TOOLS = {
     "memory_prime",
     "memory_supersede",
     "memory_use",
+    "memory_triggers",
+    "memory_dream",
+    "memory_working_self",
 }
 
 

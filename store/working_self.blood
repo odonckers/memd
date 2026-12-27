@@ -1,0 +1,129 @@
+namespace store
+
+const MAX_WORKING_SELF_BYTES: u64 = 65536
+pub const MAX_WORKING_SELF_GOALS: u64 = 20
+pub const MAX_WORKING_SELF_GOAL_CHARS: u64 = 500
+
+@derive(Eq, std.Json)
+pub struct WorkingSelf {
+  goals: Vec<str>,
+}
+
+pub fn valid_working_self_goals(goals: Vec<str>) -> bool {
+  if goals.len() > MAX_WORKING_SELF_GOALS { return false }
+  for g in goals {
+    let n = characters(g)
+    if n < 1 || n > MAX_WORKING_SELF_GOAL_CHARS || g.trim().is_empty() { return false }
+  }
+  true
+}
+
+fn check_working_self_dir(path: str) needs { std.os.Libc } fails { std.os.Errno, Invalid } {
+  let st = std.os.lstat(path)?
+  let .Some(uid) = std.os.current_euid() else { fail Invalid {} }
+  if std.sys.stat_uid(st) != uid || std.sys.stat_mode(st) != 0o40700 {
+    fail Invalid {}
+  }
+}
+
+fn exact_working_self_fields(raw: [u8]) -> bool {
+  let ok: Option<bool> = try {
+    let root = std.json.Cursor.new(raw)
+    if root.kind()? != .Object { return false }
+    let iter = root
+    let seen = Set.new<str>()
+    loop {
+      let .Some(f) = iter.next_field()? else { break }
+      let k = f.key_str()?
+      if k != "goals" || !seen.insert(move k) {
+        return false
+      }
+    }
+    seen.len() == 1
+  }
+  ok ?? false
+}
+
+fn read_working_self_file(path: str) -> WorkingSelf needs { std.os.Libc } fails { std.os.Errno, Invalid } {
+  let lst = std.os.lstat(path)?
+  let .Some(uid) = std.os.current_euid() else { fail Invalid {} }
+  if std.sys.stat_uid(lst) != uid || std.sys.stat_nlink(lst) != 1 ||
+      std.sys.stat_mode(lst) != 0o100600 {
+    fail Invalid {}
+  }
+  let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+  let fd = std.os.open(path, flags, 0)?
+  defer std.os.close_quiet(move fd)
+  let st = fd.fstat()?
+  if std.sys.stat_uid(st) != uid || std.sys.stat_nlink(st) != 1 ||
+      std.sys.stat_mode(st) != 0o100600 ||
+      std.sys.stat_dev(st) != std.sys.stat_dev(lst) ||
+      std.sys.stat_ino(st) != std.sys.stat_ino(lst) ||
+      std.sys.stat_size(st) > MAX_WORKING_SELF_BYTES.to_i64() {
+    fail Invalid {}
+  }
+  let bytes = std.bytes.Bytes.new()
+  let chunk = [0u8; 4096]
+  loop {
+    let n = fd.read(mut chunk)?
+    if n == 0 { break }
+    if n > MAX_WORKING_SELF_BYTES || bytes.len() > MAX_WORKING_SELF_BYTES - n { fail Invalid {} }
+    bytes.push_bytes(chunk[0..n])
+  }
+  if !exact_working_self_fields(bytes.view_of()) { fail Invalid {} }
+  let text_opt: Option<str> = try bytes.to_str()
+  let .Some(text) = text_opt else { fail Invalid {} }
+  let parsed: Option<WorkingSelf> = try std.json.decode<WorkingSelf>(text)
+  let .Some(ws) = parsed else { fail Invalid {} }
+  if !valid_working_self_goals(ws.goals) { fail Invalid {} }
+  ws
+}
+
+fn write_working_self_file(ws_dir: str, path: str, ws: WorkingSelf)
+    needs { std.os.Libc } fails { std.os.Errno, Invalid } {
+  if present(path)? {
+    let lst = std.os.lstat(path)?
+    let .Some(uid) = std.os.current_euid() else { fail Invalid {} }
+    if std.sys.stat_uid(lst) != uid || std.sys.stat_nlink(lst) != 1 ||
+        std.sys.stat_mode(lst) != 0o100600 {
+      fail Invalid {}
+    }
+  }
+  let encoded = std.json.encode(ws)
+  if encoded.len() > MAX_WORKING_SELF_BYTES { fail Invalid {} }
+  std.os.replace_file_bytes_with_mode(std.bytes.of_str(path), std.bytes.of_str(encoded), .Synced, 0o600)?
+  std.os.sync_dir(ws_dir)?
+}
+
+/// Read persisted working-self goals for one mind without modifying disk (returns `[]` if uninitialized).
+pub fn read_working_self(state: str, agent: str) -> Vec<str>
+    needs { std.os.Libc } fails { std.os.Errno, Invalid } {
+  if !valid_agent(agent) { fail Invalid {} }
+  check_path(state)?
+  if !present(state)? { return [] }
+  check_working_self_dir(state)?
+  let folder = "$state/botd-mem"
+  if !present(folder)? { return [] }
+  check_working_self_dir(folder)?
+  let ws_dir = "$folder/working-self"
+  if !present(ws_dir)? { return [] }
+  check_working_self_dir(ws_dir)?
+  let path = "$ws_dir/$agent.json"
+  if !present(path)? { return [] }
+  read_working_self_file(path)?.goals
+}
+
+/// Atomically persist active working-self goals for one mind under `<state>/botd-mem/working-self/<agent>.json`.
+pub fn write_working_self(state: str, agent: str, goals: Vec<str>) -> Vec<str>
+    needs { std.os.Libc } fails { std.os.Errno, Invalid } {
+  if !valid_agent(agent) || !valid_working_self_goals(goals) { fail Invalid {} }
+  check_path(state)?
+  directory(state)?
+  let folder = "$state/botd-mem"
+  directory(folder)?
+  let ws_dir = "$folder/working-self"
+  directory(ws_dir)?
+  let path = "$ws_dir/$agent.json"
+  write_working_self_file(ws_dir, path, WorkingSelf { goals: goals.clone() })?
+  goals.clone()
+}

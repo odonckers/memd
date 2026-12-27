@@ -1,7 +1,7 @@
 namespace store
 
 pub const CACHE_MAGIC: str = "MEMDIDX1"
-pub const CACHE_VERSION: u64 = 3
+pub const CACHE_VERSION: u64 = 4
 const MAX_CACHE_BYTES: u64 = 67108864
 
 /// Document tokenization shared by the index cache and BM25 ranker.
@@ -195,6 +195,14 @@ fn compute_cache_digest(cache: CachedIndex) -> Option<str> {
     push_framed_opt_str(mut b, r.superseded_by)
     push_framed_opt_str(mut b, r.change_reason)
     b.push_byte(if r.change_note { 1 } else { 0 })
+    push_framed_opt_str(mut b, r.gist)
+    b.push_u64_le(r.trigger.len())
+    for s in r.trigger { push_framed_str(mut b, s) }
+    b.push_u64_le(r.success_count)
+    b.push_u64_le(r.failure_count)
+    b.push_u64_le(r.derived_from.len())
+    for s in r.derived_from { push_framed_str(mut b, s) }
+    push_framed_opt_str(mut b, r.audience_id)
   }
   b.push_u64_le(cache.lengths.len())
   for l in cache.lengths { b.push_u64_le(l) }
@@ -251,11 +259,24 @@ pub fn build_cached_index(agent: str, move fingerprint: Vec<FileStamp>, move rec
     let text = records[i].content
     let tokens = lexemes(text, text.len())
     lengths.push(tokens.len())
-    total = total + tokens.len()
+    if tokens.len() <= MAX_U64 - total {
+      total = total + tokens.len()
+    } else {
+      total = MAX_U64
+    }
     let counts = Map.new<str, u64>()
     for term in tokens {
       let n = counts.lookup(term) ?? 0
-      counts.insert(term.clone(), n + 1)
+      if n < MAX_U64 {
+        counts.insert(term.clone(), n + 1)
+      }
+    }
+    if records[i].gist is .Some(g) {
+      for gterm in lexemes(g, g.len()) {
+        if !counts.contains(gterm) {
+          counts.insert(gterm.clone(), 1)
+        }
+      }
     }
     for term in counts.keys_view() {
       postings.push_entry(term.clone(), Posting { row: i, frequency: counts.lookup(term) ?? 0 })
@@ -418,7 +439,7 @@ pub fn load_cache_safe(cache_dir: str, agent: str, expected_fp: Vec<FileStamp>) 
     loop {
       let n = fd.read(mut chunk)?
       if n == 0 { break }
-      if bytes.len() + n > MAX_CACHE_BYTES { return .None }
+      if n > MAX_CACHE_BYTES || bytes.len() > MAX_CACHE_BYTES - n { return .None }
       bytes.push_bytes(chunk[0..n])
     }
     let text: Option<str> = try bytes.to_str()
