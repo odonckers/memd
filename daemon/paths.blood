@@ -1,0 +1,60 @@
+namespace memd
+
+struct Paths { config: str, minds: str, log: str, index: str, socket: str, state_home: str }
+
+fn strip_trailing_slashes(path: str) -> str {
+  let end = path.len()
+  while end > 1 && path.byte(end - 1) == 47 { end = end - 1 }
+  path[0..end].clone()
+}
+
+fn join_path(base: str, tail: str) -> str {
+  if base.is_empty() { return tail.clone() }
+  let clean = strip_trailing_slashes(base)
+  if clean == "/" { return "/$tail" }
+  "$clean/$tail"
+}
+
+fn xdg(env: Map<str, str>, name: str, home: str, fallback: str) -> str {
+  let base = env.lookup(name) ?? ""
+  if base.starts_with("/") { return strip_trailing_slashes(base) }
+  join_path(home, fallback)
+}
+
+fn resolve_paths() -> Paths needs { std.sys.Env, std.sys.Stdio } fails { store.Invalid } {
+  // Env.var conflates invalid UTF-8 with an unset override.
+  let env = Map.new<str, str>()
+  let names: Vec<str> = ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
+                         "XDG_CACHE_HOME", "XDG_RUNTIME_DIR"]
+  for name in names {
+    let .Some(raw) = std.sys.Env.var_bytes(name) else { continue }
+    let decoded: Option<str> = try raw.to_str()
+    let .Some(value) = decoded else {
+      std.sys.Stdio.eprintln("memd: $name must be valid UTF-8")
+      fail store.Invalid {}
+    }
+    env.insert(name.clone(), move value)
+  }
+  let .Some(home) = env.lookup("HOME") else {
+    std.sys.Stdio.eprintln("memd: HOME is not set")
+    fail store.Invalid {}
+  }
+  let config = join_path(xdg(env, "XDG_CONFIG_HOME", home, ".config"), "botd-mem/config.toml")
+  let minds = join_path(xdg(env, "XDG_DATA_HOME", home, ".local/share"), "botd-mem/minds")
+  let state_home = xdg(env, "XDG_STATE_HOME", home, ".local/state")
+  let state = join_path(state_home, "botd-mem")
+  let index = join_path(xdg(env, "XDG_CACHE_HOME", home, ".cache"), "botd-mem/index.db")
+  let runtime = env.lookup("XDG_RUNTIME_DIR") ?? ""
+  let socket = if runtime.starts_with("/") { join_path(runtime, "botd-mem/memory.sock") }
+    else { "$state/run/memory.sock" }
+  Paths { config, minds, log: "$state/primings.jsonl", index, socket, state_home }
+}
+
+fn show_paths() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+  let resolved: Option<Paths> = try resolve_paths()
+  let .Some(p) = resolved else { return 1 }
+  let output = "config\t${p.config}\nminds\t${p.minds}\nlog\t${p.log}\nindex\t${p.index}\nsocket\t${p.socket}\n"
+  try { std.sys.Stdio.write_out(std.bytes.of_str(output))?; 0 } catch {
+    _ => { std.sys.Stdio.eprintln("memd: cannot write paths"); 1 },
+  }
+}

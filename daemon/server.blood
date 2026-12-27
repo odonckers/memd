@@ -1,0 +1,248 @@
+namespace memd
+
+struct Home { policy: str, state: str }
+
+@derive(Copy)
+struct Denied {}
+
+fn authorized(home: Home, r: Request, call: str) -> bool
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+  try {
+    let grants = policy(home.policy)?
+    grants.allows(r.agent, r.token, call, std.time.wall_ns() / 1000000)
+  } catch { _ => { std.sys.Stdio.eprintln("memory policy rejected"); false } }
+}
+
+fn read_request(home: Home, fd: std.os.Fd) -> Request
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { store.Invalid, Denied, std.os.Errno, std.Malformed } {
+  let bytes = std.bytes.Bytes.new()
+  let chunk = [0u8; 4096]
+  let deadline = io_deadline()
+  let end: u64 = 0
+  loop {
+    let n = receive(fd, mut chunk, deadline)?
+    if n == 0 { fail store.Invalid {} }
+    bytes.push_bytes(chunk[0..n])
+    end = std.bytes.find(bytes, 0, bytes.len(), std.bytes.of_str("\r\n\r\n"))
+    if end > 16384 { fail store.Invalid {} }
+    if end < bytes.len() { break }
+  }
+  let head = std.text.from_utf8_slice(bytes.view_of()[0..end])?
+  let lines = head.split("\r\n")
+  // Validate complete CRLF-delimited lines before normalizing any credentials.
+  for line in lines {
+    for j in 0..line.len() {
+      let b = line.byte(j)
+      if (b < 32 && b != 9) || b == 127 { fail store.Invalid {} }
+    }
+  }
+  let first = lines[0].split(" ")
+  if first.len() != 3 || first[2] != "HTTP/1.1" { fail store.Invalid {} }
+  let headers = Map.new<str, str>()
+  for i in 1..lines.len() {
+    let line = lines[i].clone()
+    let colon = line.find(":") ?? 0
+    if colon == 0 { fail store.Invalid {} }
+    let name = std.text.ascii_lower_str(line[0..colon].clone())
+    for j in 0..name.len() {
+      let b = name.byte(j)
+      if !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) && b != 45 { fail store.Invalid {} }
+    }
+    if headers.contains(name) && (name == "memory-agent" || name == "authorization") { fail Denied {} }
+    if headers.contains(name) || name == "transfer-encoding" { fail store.Invalid {} }
+    let value = line[colon+1..line.len()].clone()
+    headers.insert(move name, std.text.trim_bytes(value, |b| b == 32 || b == 9))
+  }
+  let size = headers.lookup("content-length") ?? "0"
+  for i in 0..size.len() {
+    if !std.text.is_ascii_digit(size.byte(i)) { fail store.Invalid {} }
+  }
+  let length = std.num.parse_u64(size) ?? 1048577
+  if length > 1048576 { fail store.Invalid {} }
+  let auth = headers.lookup("authorization") ?? ""
+  let token = if auth.starts_with("Bearer ") { auth[7..auth.len()].clone() } else { "" }
+  let target = first[1].clone()
+  let mark = target.find("?") ?? target.len()
+  let request = Request { method: first[0].clone(), path: target[0..mark].clone(),
+                          query: parameters(target), agent: headers.lookup("memory-agent") ?? "",
+                          token, body: "" }
+  // Authenticate before collecting the body, then reload the grant at dispatch.
+  if !request.public() && !authorized(home, request, "") { fail Denied {} }
+  let total = end + 4 + length
+  while bytes.len() < total {
+    let n = receive(fd, mut chunk, deadline)?
+    if n == 0 { fail store.Invalid {} }
+    bytes.push_bytes(chunk[0..n])
+  }
+  if bytes.len() != total { fail store.Invalid {} }
+  request.body = std.text.from_utf8_slice(bytes.view_of()[end+4..total])?
+  request
+}
+
+fn dispatch(home: Home, db: store.Store, r: Request) -> Reply
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+  if r.public() {
+    return Reply { status: 200, body: "{\"protocol\":\"0.1\",\"priming\":\"0.6-draft\",\"server\":{\"name\":\"memd\",\"version\":\"0.1.0\"},\"calls\":[\"prime\",\"remember\",\"list\",\"read\",\"edit\",\"pin\",\"forget\",\"export\",\"import\"]}" }
+  }
+  let call = operation(r)
+  let allowed = authorized(home, r, call) && (call.is_empty() || r.own_mind())
+  std.sys.Stdio.eprintln("memory call=$call allowed=$allowed")
+  if !allowed { return denied() }
+  if call.is_empty() { return error(404, "not_found", "No such route.") }
+  try {
+    route(db, r, call, home.state)?
+  } catch {
+    std.json.Bad { .. } => bad("The body is not JSON."),
+    std.Malformed { .. } => bad("Invalid data."),
+    _ => { std.sys.Stdio.eprintln("memory store rejected operation"); error(500, "internal", "Cannot access the memory store.") },
+  }
+}
+
+fn serve_one(home: Home, db: store.Store, fd: std.os.Fd)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.os.Errno } {
+  let .Some(uid) = std.os.current_euid() else { return }
+  if std.os.unix_peer(fd)?.uid() != uid { return }
+  std.os.set_nonblocking(fd)?
+  let reply = try {
+    let r = read_request(home, fd)?
+    dispatch(home, db, r)
+  } catch {
+    std.os.Errno { code } if code == std.os.ETIMEDOUT => return,
+    Denied {} => { std.sys.Stdio.eprintln("memory authentication denied"); denied() },
+    _ => { std.sys.Stdio.eprintln("memory invalid request"); bad("Invalid HTTP request.") },
+  }
+  let status = reply.status
+  let wire = "HTTP/1.1 $status \r\nConnection: close\r\n"
+  if status != 204 {
+    wire.push("Content-Type: application/json\r\nContent-Length: ${reply.body.len()}\r\n")
+  }
+  wire.push("\r\n")
+  wire.push(reply.body)
+  send_reply(fd, std.bytes.of_str(wire))?
+}
+
+fn path_parent(path: str) -> str fails { store.Invalid } {
+  if !path.starts_with("/") || path == "/" || path.contains("\0") { fail store.Invalid {} }
+  let slash = path.rfind("/") ?? 0
+  if slash == 0 { return "/" }
+  path[0..slash].clone()
+}
+
+fn ensure_private_dirs(root: str, target: str) needs { std.os.Libc } fails { store.Invalid, std.os.Errno } {
+  if !target.starts_with("/") || target == "/" || target.contains("\0") { fail store.Invalid {} }
+  let parts = target[1..target.len()].clone().split("/")
+  if parts.is_empty() { fail store.Invalid {} }
+  let cur = ""
+  for i in 0..parts.len() {
+    let part = parts[i].clone()
+    if part.is_empty() || part == "." || part == ".." { fail store.Invalid {} }
+    let prev = if cur.is_empty() { "/" } else { cur.clone() }
+    cur.push("/$part")
+    if !store.present(cur)? {
+      store.directory(cur)?
+      std.os.sync_dir(prev)?
+    } else {
+      let st = std.os.lstat(cur)?
+      if (std.sys.stat_mode(st) & 0o170000) != 0o040000 { fail store.Invalid {} }
+      if cur.starts_with("$root/") {
+        store.directory(cur)?
+      }
+    }
+  }
+}
+
+fn run_serve() needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { store.Invalid, std.os.Errno, std.sys.IoError, std.json.Bad, std.Malformed } {
+  let root = std.sys.Env.var("MEMD_TEST_HOME") ?? ""
+  let access = std.sys.Env.var("BOTD_MEM_ACCESS_FILE") ?? ""
+  if !root.starts_with("/") || root == "/" ||
+      root != (std.sys.Env.var("HOME") ?? "") || root != (std.sys.Env.var("XDG_RUNTIME_DIR") ?? "") ||
+      !access.starts_with("/") || !store.present(root)? { fail store.Invalid {} }
+  let end = root.len()
+  while end > 1 && root.byte(end - 1) == 47 { end = end - 1 }
+  if end == 1 { fail store.Invalid {} }
+  root = root[0..end].clone()
+  store.check_path(root)?
+  store.directory(root)?
+  let _ = policy(access)?
+  let p = resolve_paths()?
+  let socket = p.socket
+  let runtime = path_parent(socket)?
+  ensure_private_dirs(root, runtime)?
+  store.directory(runtime)?
+  let lock = std.os.open(runtime, std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_directory() | std.os.o_nofollow(), 0)?
+  defer std.os.close_quiet(move lock)
+  std.os.flock(lock, .ExclusiveNonBlocking)?
+  let minds = p.minds
+  let minds_parent = path_parent(minds)?
+  ensure_private_dirs(root, minds)?
+  store.directory(minds_parent)?
+  store.directory(minds)?
+  let db = store.open(minds)?
+  defer db.close()
+  let state_base = p.state_home
+  let state_folder = path_parent(p.log)?
+  ensure_private_dirs(root, state_folder)?
+  store.directory(state_base)?
+  store.directory(state_folder)?
+  if store.present(socket)? {
+    if (std.sys.stat_mode(std.os.lstat(socket)?) & 0o170000) != 0o140000 { fail store.Invalid {} }
+    try {
+      let live = std.os.unix_connect(socket)?
+      std.os.close_quiet(move live)
+      fail store.Invalid {}
+    } catch {
+      std.os.Errno { code } if code == std.os.ECONNREFUSED => std.os.unlink(socket)?,
+      _ => ?,
+    }
+  }
+  let home = Home { policy: access, state: state_base }
+  let listener = std.os.unix_listen_with_mode(socket, 16, 0o600)?
+  defer std.os.close_quiet(move listener)
+  std.sys.Stdio.eprintln("serving on $socket")
+  while true {
+    let fd = std.os.unix_accept(listener)?
+    defer std.os.close_quiet(move fd)
+    let _ = (try serve_one(home, db, fd)).ok()
+  }
+}
+
+fn run_backup(dest: str) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio } {
+  try {
+    let p = resolve_paths()?
+    store.backup(p.minds, p.log, dest)?
+    std.sys.Stdio.write_out(std.bytes.of_str("backed up to $dest\n"))?
+    0
+  } catch {
+    _ => { std.sys.Stdio.eprintln("memd: backup failed"); 1 },
+  }
+}
+
+fn run_restore(src: str) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio } {
+  try {
+    let p = resolve_paths()?
+    store.restore(p.minds, p.log, src)?
+    std.sys.Stdio.write_out(std.bytes.of_str("restored from $src\n"))?
+    0
+  } catch {
+    _ => { std.sys.Stdio.eprintln("memd: restore failed"); 1 },
+  }
+}
+
+/// Print XDG paths, serve the memory daemon, back up/restore offline, or run the open MCP bridge.
+pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+  let args = std.os.args()
+  if args.len() == 1 && args[0] == "paths" { return show_paths() }
+  if args.len() == 2 && args[0] == "backup" { return run_backup(args[1]) }
+  if args.len() == 2 && args[0] == "restore" { return run_restore(args[1]) }
+  if args.len() >= 1 && args[0] == "mcp" { return run_mcp(args) }
+  if args.len() == 1 && args[0] == "serve" {
+    return try { run_serve()?; 0 } catch {
+      _ => { std.sys.Stdio.eprintln("memd: check serve arguments, private test home, socket and access policy."); 1 },
+    }
+  }
+  std.sys.Stdio.eprintln("Usage: memd <paths|serve|backup <dest>|restore <src>|mcp [--socket <path>] [--agent <name>]>")
+  2
+}

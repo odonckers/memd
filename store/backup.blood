@@ -1,0 +1,270 @@
+namespace store
+
+fn parent_dir(path: str) -> str fails { Invalid } {
+  if !path.starts_with("/") || path == "/" || path.contains("\0") { fail Invalid {} }
+  let slash = path.rfind("/") ?? 0
+  if slash == 0 { return "/" }
+  path[0..slash].clone()
+}
+
+fn leaf_name(path: str) -> str fails { Invalid } {
+  if !path.starts_with("/") || path == "/" || path.contains("\0") { fail Invalid {} }
+  let slash = path.rfind("/") ?? 0
+  let name = path[slash + 1..path.len()].clone()
+  if name.is_empty() || name == "." || name == ".." { fail Invalid {} }
+  name
+}
+
+pub fn paths_overlap(a: str, b: str) -> bool {
+  a == b || a.starts_with("$b/") || b.starts_with("$a/")
+}
+
+fn check_real_dir(path: str) needs { std.os.Libc } fails { Invalid, std.os.Errno } {
+  let lst = std.os.lstat(path)?
+  let .Some(uid) = std.os.current_euid() else { fail Invalid {} }
+  if std.sys.stat_uid(lst) != uid || (std.sys.stat_mode(lst) & 0o170077) != 0o040000 {
+    fail Invalid {}
+  }
+  let flags = std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_directory() | std.os.o_nofollow()
+  let fd = std.os.open(path, flags, 0)?
+  defer std.os.close_quiet(move fd)
+  let st = fd.fstat()?
+  if std.sys.stat_uid(st) != uid || (std.sys.stat_mode(st) & 0o170077) != 0o040000 ||
+      std.sys.stat_dev(st) != std.sys.stat_dev(lst) ||
+      std.sys.stat_ino(st) != std.sys.stat_ino(lst) {
+    fail Invalid {}
+  }
+}
+
+fn preflight_regular(path: str) needs { std.os.Libc } fails { Invalid, std.os.Errno } {
+  let lst = std.os.lstat(path)?
+  let .Some(uid) = std.os.current_euid() else { fail Invalid {} }
+  if std.sys.stat_uid(lst) != uid || std.sys.stat_nlink(lst) != 1 ||
+      (std.sys.stat_mode(lst) & 0o170077) != 0o100000 {
+    fail Invalid {}
+  }
+  let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+  let fd = std.os.open(path, flags, 0)?
+  defer std.os.close_quiet(move fd)
+  let st = fd.fstat()?
+  if std.sys.stat_uid(st) != uid || std.sys.stat_nlink(st) != 1 ||
+      (std.sys.stat_mode(st) & 0o170077) != 0o100000 ||
+      std.sys.stat_dev(st) != std.sys.stat_dev(lst) ||
+      std.sys.stat_ino(st) != std.sys.stat_ino(lst) {
+    fail Invalid {}
+  }
+}
+
+fn preflight_tree(dir: str) needs { std.os.Libc } fails { Invalid, std.os.Errno } {
+  check_real_dir(dir)?
+  for entry in mutation_entries(dir)? {
+    let sp = "$dir/${entry.name}"
+    let st = std.os.lstat(sp)?
+    let kind = std.sys.stat_mode(st) & 0o170000
+    if kind == 0o040000 {
+      preflight_tree(sp)?
+    } else if kind == 0o100000 {
+      preflight_regular(sp)?
+    } else {
+      fail Invalid {}
+    }
+  }
+}
+
+fn stream_into_temp(src_fd: std.os.Fd, tmp: str) needs { std.os.Libc } fails { Invalid, std.os.Errno } {
+  let dst_flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC | std.os.o_nofollow()
+  let dst_fd = std.os.open(tmp, dst_flags, 0o600)?
+  defer std.os.close_quiet(move dst_fd)
+  let st = dst_fd.fstat()?
+  let .Some(uid) = std.os.current_euid() else { fail Invalid {} }
+  if std.sys.stat_uid(st) != uid || std.sys.stat_nlink(st) != 1 ||
+      std.sys.stat_mode(st) != 0o100600 {
+    fail Invalid {}
+  }
+  let chunk = [0u8; 8192]
+  loop {
+    let n = src_fd.read(mut chunk)?
+    if n == 0 { break }
+    std.os.write_all(dst_fd, chunk[0..n])?
+  }
+  std.os.sync(dst_fd)?
+}
+
+fn copy_file_synced(src: str, dst: str) needs { std.os.Libc } fails { Invalid, std.os.Errno } {
+  let lst = std.os.lstat(src)?
+  let .Some(uid) = std.os.current_euid() else { fail Invalid {} }
+  if std.sys.stat_uid(lst) != uid || std.sys.stat_nlink(lst) != 1 ||
+      (std.sys.stat_mode(lst) & 0o170077) != 0o100000 {
+    fail Invalid {}
+  }
+  let src_flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+  let src_fd = std.os.open(src, src_flags, 0)?
+  defer std.os.close_quiet(move src_fd)
+  let st = src_fd.fstat()?
+  if std.sys.stat_uid(st) != uid || std.sys.stat_nlink(st) != 1 ||
+      (std.sys.stat_mode(st) & 0o170077) != 0o100000 ||
+      std.sys.stat_dev(st) != std.sys.stat_dev(lst) ||
+      std.sys.stat_ino(st) != std.sys.stat_ino(lst) {
+    fail Invalid {}
+  }
+  let dst_parent = parent_dir(dst)?
+  let dst_name = leaf_name(dst)?
+  let tmp = "$dst_parent/.$dst_name.tmp"
+  let ok: Option<()> = try {
+    stream_into_temp(src_fd, tmp)?
+    std.os.rename(tmp, dst)?
+    std.os.sync_dir(dst_parent)?
+  }
+  if ok.is_none() {
+    std.os.unlink_quiet(tmp)
+    fail Invalid {}
+  }
+}
+
+fn copy_tree(src: str, dst: str) needs { std.os.Libc } fails { Invalid, std.os.Errno } {
+  check_real_dir(src)?
+  directory(dst)?
+  for entry in mutation_entries(src)? {
+    let sp = "$src/${entry.name}"
+    let dp = "$dst/${entry.name}"
+    let st = std.os.lstat(sp)?
+    let kind = std.sys.stat_mode(st) & 0o170000
+    if kind == 0o040000 {
+      copy_tree(sp, dp)?
+    } else if kind == 0o100000 {
+      copy_file_synced(sp, dp)?
+    } else {
+      fail Invalid {}
+    }
+  }
+  std.os.sync_dir(dst)?
+}
+
+fn ensure_tree_empty(path: str) needs { std.os.Libc } fails { Invalid, std.os.Errno } {
+  check_real_dir(path)?
+  for entry in mutation_entries(path)? {
+    let child = "$path/${entry.name}"
+    let st = std.os.lstat(child)?
+    if (std.sys.stat_mode(st) & 0o170000) == 0o040000 {
+      ensure_tree_empty(child)?
+    } else {
+      fail Invalid {}
+    }
+  }
+}
+
+fn preflight_parents(path: str) needs { std.os.Libc } fails { Invalid, std.os.Errno } {
+  if !path.starts_with("/") || path == "/" || path.contains("\0") { fail Invalid {} }
+  let parts = path[1..path.len()].clone().split("/")
+  if parts.is_empty() { fail Invalid {} }
+  let cur = ""
+  for i in 0..parts.len() {
+    let part = parts[i].clone()
+    if part.is_empty() || part == "." || part == ".." { fail Invalid {} }
+    cur.push("/$part")
+    if present(cur)? {
+      let st = std.os.lstat(cur)?
+      if (std.sys.stat_mode(st) & 0o170000) != 0o040000 { fail Invalid {} }
+    }
+  }
+}
+
+fn ensure_parents(path: str) needs { std.os.Libc } fails { Invalid, std.os.Errno } {
+  if !path.starts_with("/") || path == "/" || path.contains("\0") { fail Invalid {} }
+  let parts = path[1..path.len()].clone().split("/")
+  if parts.is_empty() { fail Invalid {} }
+  let cur = ""
+  for i in 0..parts.len() {
+    let part = parts[i].clone()
+    if part.is_empty() || part == "." || part == ".." { fail Invalid {} }
+    let prev = if cur.is_empty() { "/" } else { cur.clone() }
+    cur.push("/$part")
+    if !present(cur)? {
+      std.os.mkdir(cur, 0o700)?
+      std.os.sync_dir(prev)?
+    } else {
+      let st = std.os.lstat(cur)?
+      if (std.sys.stat_mode(st) & 0o170000) != 0o040000 { fail Invalid {} }
+    }
+  }
+}
+
+/// Offline backup of minds/ and primings.jsonl into a new owner-only directory.
+pub fn backup(minds: str, log_path: str, dest: str) needs { std.os.Libc } fails { Invalid, std.os.Errno } {
+  if !dest.starts_with("/") || dest == "/" || dest.contains("\0") { fail Invalid {} }
+  if !minds.starts_with("/") || minds == "/" || minds.contains("\0") { fail Invalid {} }
+  if !log_path.starts_with("/") || log_path == "/" || log_path.contains("\0") { fail Invalid {} }
+  check_path(dest)?
+  check_path(minds)?
+  if paths_overlap(dest, minds) || paths_overlap(dest, log_path) { fail Invalid {} }
+  let stage = "$dest.staging"
+  if paths_overlap(stage, minds) || paths_overlap(stage, log_path) { fail Invalid {} }
+  if present(dest)? || present(stage)? { fail Invalid {} }
+  let dest_parent = parent_dir(dest)?
+  if !present(minds)? { fail Invalid {} }
+
+  let db = open(minds)?
+  defer db.close()
+  db.verify_root()?
+
+  preflight_tree(minds)?
+  let has_log = present(log_path)?
+  if has_log {
+    check_path(log_path)?
+    preflight_regular(log_path)?
+  }
+
+  let ok: Option<()> = try {
+    directory(stage)?
+    copy_tree(minds, "$stage/minds")?
+    if has_log {
+      copy_file_synced(log_path, "$stage/primings.jsonl")?
+    }
+    std.os.sync_dir(stage)?
+    std.os.rename(stage, dest)?
+    std.os.sync_dir(dest_parent)?
+  }
+  if ok.is_none() {
+    let _ = try std.os.remove_all(stage)
+    fail Invalid {}
+  }
+}
+
+/// Offline restore of minds/ and optional primings.jsonl into an empty destination store.
+pub fn restore(minds: str, log_path: str, src: str) needs { std.os.Libc } fails { Invalid, std.os.Errno } {
+  if !src.starts_with("/") || src == "/" || src.contains("\0") { fail Invalid {} }
+  if !minds.starts_with("/") || minds == "/" || minds.contains("\0") { fail Invalid {} }
+  if !log_path.starts_with("/") || log_path == "/" || log_path.contains("\0") { fail Invalid {} }
+  if paths_overlap(src, minds) || paths_overlap(src, log_path) { fail Invalid {} }
+  check_path(src)?
+  check_real_dir(src)?
+
+  let src_minds = "$src/minds"
+  if !present(src_minds)? { fail Invalid {} }
+  preflight_tree(src_minds)?
+
+  let src_log = "$src/primings.jsonl"
+  let has_src_log = present(src_log)?
+  let log_dir = parent_dir(log_path)?
+  if has_src_log {
+    if log_dir == "/" { fail Invalid {} }
+    preflight_regular(src_log)?
+    preflight_parents(log_dir)?
+    if present(log_path)? { fail Invalid {} }
+  }
+  preflight_parents(minds)?
+
+  ensure_parents(minds)?
+  let db = open(minds)?
+  defer db.close()
+  db.verify_root()?
+  ensure_tree_empty(minds)?
+
+  copy_tree(src_minds, minds)?
+  std.os.sync_dir(minds)?
+  if has_src_log {
+    ensure_parents(log_dir)?
+    copy_file_synced(src_log, log_path)?
+    std.os.sync_dir(log_dir)?
+  }
+}

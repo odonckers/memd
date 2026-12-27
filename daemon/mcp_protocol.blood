@@ -1,0 +1,418 @@
+namespace memd
+
+// Pure Model Context Protocol (MCP) JSON-RPC 2.0 routing and tool planning.
+// Kept free of host/socket effects so every protocol rule is VM-testable.
+
+enum McpAction {
+  Ignore,
+  Respond { json: str },
+  CallTool { id_raw: str, method: str, path: str, body: str, anonymous: bool },
+  ReadCapabilities { id_raw: str },
+  Batch { actions: Vec<McpAction> },
+}
+
+fn hex_digit(n: u8) -> str {
+  match n {
+    0 => "0", 1 => "1", 2 => "2", 3 => "3", 4 => "4", 5 => "5", 6 => "6", 7 => "7",
+    8 => "8", 9 => "9", 10 => "A", 11 => "B", 12 => "C", 13 => "D", 14 => "E", _ => "F",
+  }
+}
+
+fn percent_encode(mut out: str, text: str) {
+  for i in 0..text.len() {
+    let b = text.byte(i)
+    let unreserved = std.text.is_ascii_lower(b) || std.text.is_ascii_upper(b) ||
+                     std.text.is_ascii_digit(b) || b == 45 || b == 46 || b == 95 || b == 126
+    if unreserved {
+      out.push(text[i..i+1])
+    } else {
+      out.push("%")
+      out.push(hex_digit(b / 16))
+      out.push(hex_digit(b % 16))
+    }
+  }
+}
+
+fn rpc_ok(id_raw: str, result_json: str) -> str {
+  "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result_json}"
+}
+
+fn rpc_err(id_raw: str, code: i64, message: str) -> str {
+  let msg = std.json.encode(message)
+  "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":$code,\"message\":$msg}}"
+}
+
+fn mcp_tool_result(text: str, is_error: bool) -> str {
+  let encoded = std.json.encode(text)
+  "{\"content\":[{\"type\":\"text\",\"text\":$encoded}],\"isError\":$is_error}"
+}
+
+fn mcp_initialize(params: Option<std.json.Cursor>) -> str {
+  let version = "2025-06-18"
+  if params is .Some(p) {
+    let requested: Option<str> = try { p.opt_str("protocolVersion")? ?? "" }
+    if requested is .Some(v) && (v == "2024-11-05" || v == "2025-03-26" || v == "2025-06-18") {
+      version = v
+    }
+  }
+  let out = std.json.Writer.new()
+  out.begin_object()
+  out.field_str("protocolVersion", version)
+  out.key("capabilities")
+  out.begin_object()
+  out.key("tools")
+  out.begin_object()
+  out.end_object()
+  out.key("resources")
+  out.begin_object()
+  out.end_object()
+  out.end_object()
+  out.key("serverInfo")
+  out.begin_object()
+  out.field_str("name", "memd")
+  out.field_str("version", "0.1.0")
+  out.end_object()
+  out.field_str("instructions", "Open MCP interface to the local memd memory daemon. All operations honor memd scoped access policy.")
+  out.end_object()
+  out.finish()
+}
+
+fn mcp_tools_list() -> str {
+  let tools = "{\"tools\":["
+  tools.push("{\"name\":\"memory_capabilities\",\"description\":\"Inspect memd protocol versions and advertised operations.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}},")
+  tools.push("{\"name\":\"memory_remember\",\"description\":\"Store a new memory record and return its server-assigned UUID.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"content\":{\"type\":\"string\",\"description\":\"Memory text (1-20000 characters).\"},\"kind\":{\"type\":\"string\",\"description\":\"Memory kind (currently fact).\"}},\"required\":[\"content\"],\"additionalProperties\":false}},")
+  tools.push("{\"name\":\"memory_read\",\"description\":\"Read one memory record by UUID.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"Canonical UUID of the memory.\"}},\"required\":[\"id\"],\"additionalProperties\":false}},")
+  tools.push("{\"name\":\"memory_edit\",\"description\":\"Replace the content of an existing memory record.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"Canonical UUID of the memory.\"},\"content\":{\"type\":\"string\",\"description\":\"Replacement text (1-20000 characters).\"}},\"required\":[\"id\",\"content\"],\"additionalProperties\":false}},")
+  tools.push("{\"name\":\"memory_pin\",\"description\":\"Pin or unpin a memory record for standing priming.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"Canonical UUID of the memory.\"},\"pinned\":{\"type\":\"boolean\",\"description\":\"True to pin, false to unpin.\"}},\"required\":[\"id\",\"pinned\"],\"additionalProperties\":false}},")
+  tools.push("{\"name\":\"memory_forget\",\"description\":\"Archive a memory record into forgotten/ without deleting history.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"Canonical UUID of the memory.\"}},\"required\":[\"id\"],\"additionalProperties\":false}},")
+  tools.push("{\"name\":\"memory_recall\",\"description\":\"Search or chronologically list memories in the agent's mind.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\",\"description\":\"Optional search query.\"},\"pinned\":{\"type\":\"boolean\",\"description\":\"Optional filter for pinned records only.\"},\"limit\":{\"type\":\"integer\",\"description\":\"Page size (1-500, default 50).\"},\"cursor\":{\"type\":\"string\",\"description\":\"Opaque pagination cursor from a previous page.\"}},\"additionalProperties\":false}},")
+  tools.push("{\"name\":\"memory_prime\",\"description\":\"Assemble standing and cued memory layers for an incoming event.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\",\"description\":\"Event text to cue recall (1-20000 characters).\"},\"standing_budget\":{\"type\":\"integer\",\"description\":\"Token budget for standing layer (0-20000).\"},\"cued_budget\":{\"type\":\"integer\",\"description\":\"Token budget for cued layer (0-20000).\"},\"standing_hash\":{\"type\":\"string\",\"description\":\"Optional cached standing hash.\"}},\"required\":[\"text\"],\"additionalProperties\":false}}")
+  tools.push("]}")
+  tools
+}
+
+fn mcp_resources_list() -> str {
+  "{\"resources\":[{\"uri\":\"memd://capabilities\",\"name\":\"memd capabilities\",\"description\":\"Negotiated protocol versions and operations advertised by memd.\",\"mimeType\":\"application/json\"}]}"
+}
+
+fn mcp_plan_tool(id_raw: str, params: std.json.Cursor) -> McpAction {
+  let name_res: Option<str> = try { params.field("name")?.as_str()? }
+  let .Some(name) = name_res else { return .Respond { json: rpc_err(id_raw, -32602, "Missing tool name.") } }
+  let args_res: Option<Option<std.json.Cursor>> = try { params.get_field("arguments")? }
+  let .Some(args_opt) = args_res else { return .Respond { json: rpc_err(id_raw, -32602, "Invalid tool arguments.") } }
+  if args_opt is .Some(ac) {
+    let ak: Option<std.json.Kind> = try ac.kind()
+    if ak != .Some(.Object) {
+      return .Respond { json: rpc_err(id_raw, -32602, "Invalid tool arguments.") }
+    }
+  }
+
+  if name == "memory_capabilities" {
+    return .CallTool { id_raw: id_raw.clone(), method: "GET", path: "/v1/capabilities", body: "", anonymous: true }
+  }
+  if name == "memory_remember" {
+    let .Some(args) = args_opt else { return .Respond { json: rpc_err(id_raw, -32602, "Missing arguments.") } }
+    let content_res: Option<str> = try { args.field("content")?.as_str()? }
+    let .Some(content) = content_res else { return .Respond { json: rpc_err(id_raw, -32602, "Missing required string field `content`.") } }
+    let kind_res: Option<str> = try { args.opt_str("kind")? ?? "fact" }
+    let .Some(kind) = kind_res else { return .Respond { json: rpc_err(id_raw, -32602, "Field `kind` must be a string.") } }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("kind", kind)
+    w.field_str("content", content)
+    w.end_object()
+    return .CallTool { id_raw: id_raw.clone(), method: "POST", path: "/v1/memories", body: w.finish(), anonymous: false }
+  }
+  if name == "memory_read" {
+    let .Some(args) = args_opt else { return .Respond { json: rpc_err(id_raw, -32602, "Missing arguments.") } }
+    let id_opt: Option<str> = try { args.field("id")?.as_str()? }
+    let .Some(mid) = id_opt else { return .Respond { json: rpc_err(id_raw, -32602, "Missing required string field `id`.") } }
+    let parsed: Option<std.Uuid> = try std.Uuid.parse(mid)
+    let .Some(uuid) = parsed else { return .Respond { json: rpc_err(id_raw, -32602, "Field `id` must be a valid UUID.") } }
+    return .CallTool { id_raw: id_raw.clone(), method: "GET", path: "/v1/memories/${uuid.text()}", body: "", anonymous: false }
+  }
+  if name == "memory_edit" {
+    let .Some(args) = args_opt else { return .Respond { json: rpc_err(id_raw, -32602, "Missing arguments.") } }
+    let id_opt: Option<str> = try { args.field("id")?.as_str()? }
+    let .Some(mid) = id_opt else { return .Respond { json: rpc_err(id_raw, -32602, "Missing required string field `id`.") } }
+    let parsed: Option<std.Uuid> = try std.Uuid.parse(mid)
+    let .Some(uuid) = parsed else { return .Respond { json: rpc_err(id_raw, -32602, "Field `id` must be a valid UUID.") } }
+    let content_opt: Option<str> = try { args.field("content")?.as_str()? }
+    let .Some(content) = content_opt else { return .Respond { json: rpc_err(id_raw, -32602, "Missing required string field `content`.") } }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("content", content)
+    w.end_object()
+    return .CallTool { id_raw: id_raw.clone(), method: "PATCH", path: "/v1/memories/${uuid.text()}", body: w.finish(), anonymous: false }
+  }
+  if name == "memory_pin" {
+    let .Some(args) = args_opt else { return .Respond { json: rpc_err(id_raw, -32602, "Missing arguments.") } }
+    let id_opt: Option<str> = try { args.field("id")?.as_str()? }
+    let .Some(mid) = id_opt else { return .Respond { json: rpc_err(id_raw, -32602, "Missing required string field `id`.") } }
+    let parsed: Option<std.Uuid> = try std.Uuid.parse(mid)
+    let .Some(uuid) = parsed else { return .Respond { json: rpc_err(id_raw, -32602, "Field `id` must be a valid UUID.") } }
+    let pin_opt: Option<bool> = try { args.field("pinned")?.as_bool()? }
+    let .Some(pinned) = pin_opt else { return .Respond { json: rpc_err(id_raw, -32602, "Missing required boolean field `pinned`.") } }
+    let method = if pinned { "PUT" } else { "DELETE" }
+    return .CallTool { id_raw: id_raw.clone(), method, path: "/v1/memories/${uuid.text()}/pin", body: "", anonymous: false }
+  }
+  if name == "memory_forget" {
+    let .Some(args) = args_opt else { return .Respond { json: rpc_err(id_raw, -32602, "Missing arguments.") } }
+    let id_opt: Option<str> = try { args.field("id")?.as_str()? }
+    let .Some(mid) = id_opt else { return .Respond { json: rpc_err(id_raw, -32602, "Missing required string field `id`.") } }
+    let parsed: Option<std.Uuid> = try std.Uuid.parse(mid)
+    let .Some(uuid) = parsed else { return .Respond { json: rpc_err(id_raw, -32602, "Field `id` must be a valid UUID.") } }
+    return .CallTool { id_raw: id_raw.clone(), method: "DELETE", path: "/v1/memories/${uuid.text()}", body: "", anonymous: false }
+  }
+  if name == "memory_recall" {
+    let limit: u64 = 50
+    let query = ""
+    let has_q = false
+    let pinned = false
+    let cursor = ""
+    if args_opt is .Some(args) {
+      let l_res: Option<u64> = try { args.opt_u64("limit")? ?? 50 }
+      let .Some(l) = l_res else { return .Respond { json: rpc_err(id_raw, -32602, "Field `limit` must be an integer.") } }
+      limit = l
+      let q_res: Option<Option<str>> = try { args.opt_str("q")? }
+      let .Some(q_opt) = q_res else { return .Respond { json: rpc_err(id_raw, -32602, "Field `q` must be a string.") } }
+      if q_opt is .Some(q_val) { query = q_val; has_q = true }
+      let p_res: Option<bool> = try { args.opt_bool("pinned")? ?? false }
+      let .Some(p_val) = p_res else { return .Respond { json: rpc_err(id_raw, -32602, "Field `pinned` must be a boolean.") } }
+      pinned = p_val
+      let c_res: Option<str> = try { args.opt_str("cursor")? ?? "" }
+      let .Some(c_val) = c_res else { return .Respond { json: rpc_err(id_raw, -32602, "Field `cursor` must be a string.") } }
+      cursor = c_val
+    }
+    let url = "/v1/memories?limit=$limit"
+    if has_q {
+      url.push("&q=")
+      percent_encode(mut url, query)
+    }
+    if pinned { url.push("&pinned=true") }
+    if !cursor.is_empty() {
+      url.push("&cursor=")
+      percent_encode(mut url, cursor)
+    }
+    return .CallTool { id_raw: id_raw.clone(), method: "GET", path: url, body: "", anonymous: false }
+  }
+  if name == "memory_prime" {
+    let .Some(args) = args_opt else { return .Respond { json: rpc_err(id_raw, -32602, "Missing arguments.") } }
+    let text_opt: Option<str> = try { args.field("text")?.as_str()? }
+    let .Some(text) = text_opt else { return .Respond { json: rpc_err(id_raw, -32602, "Missing required string field `text`.") } }
+    let sb_res: Option<Option<u64>> = try { args.opt_u64("standing_budget")? }
+    let .Some(sb) = sb_res else { return .Respond { json: rpc_err(id_raw, -32602, "Field `standing_budget` must be an integer.") } }
+    let cb_res: Option<Option<u64>> = try { args.opt_u64("cued_budget")? }
+    let .Some(cb) = cb_res else { return .Respond { json: rpc_err(id_raw, -32602, "Field `cued_budget` must be an integer.") } }
+    let sh_res: Option<Option<str>> = try { args.opt_str("standing_hash")? }
+    let .Some(sh) = sh_res else { return .Respond { json: rpc_err(id_raw, -32602, "Field `standing_hash` must be a string.") } }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("event")
+    w.begin_object()
+    w.field_str("text", text)
+    w.field_str("kind", "message")
+    w.end_object()
+    if sh is .Some(hash) { w.field_str("standing_hash", hash) }
+    if sb is .Some(_) || cb is .Some(_) {
+      w.key("budget")
+      w.begin_object()
+      if sb is .Some(v) { w.field_u64("standing", v) }
+      if cb is .Some(v) { w.field_u64("cued", v) }
+      w.end_object()
+    }
+    w.end_object()
+    return .CallTool { id_raw: id_raw.clone(), method: "POST", path: "/v1/prime", body: w.finish(), anonymous: false }
+  }
+  .Respond { json: rpc_err(id_raw, -32601, "Unknown tool: $name") }
+}
+
+fn valid_json_text(bytes: [u8]) -> bool {
+  let c = std.json.Cursor.new(bytes)
+  let ok: Option<()> = try c.skip_value()
+  ok.is_some() && c.at_end()
+}
+
+fn parse_http_reply(raw: str) -> Reply fails { store.Invalid } {
+  let end = raw.find("\r\n\r\n") ?? raw.len()
+  if end == 0 || end == raw.len() { fail store.Invalid {} }
+  let head = raw[0..end].clone()
+  let lines = head.split("\r\n")
+  for line in lines {
+    for j in 0..line.len() {
+      let b = line.byte(j)
+      if (b < 32 && b != 9) || b == 127 { fail store.Invalid {} }
+    }
+  }
+  let first = lines[0].split(" ")
+  if first.len() < 2 || first[0] != "HTTP/1.1" { fail store.Invalid {} }
+  let status_str = first[1].clone()
+  if status_str.len() != 3 { fail store.Invalid {} }
+  for i in 0..status_str.len() {
+    if !std.text.is_ascii_digit(status_str.byte(i)) { fail store.Invalid {} }
+  }
+  let status = std.num.parse_u64(status_str) ?? 0
+  if status < 100 || status > 599 { fail store.Invalid {} }
+  let headers = Map.new<str, str>()
+  for i in 1..lines.len() {
+    let line = lines[i].clone()
+    let colon = line.find(":") ?? 0
+    if colon == 0 { fail store.Invalid {} }
+    let name = std.text.ascii_lower_str(line[0..colon].clone())
+    for j in 0..name.len() {
+      let b = name.byte(j)
+      if !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) && b != 45 {
+        fail store.Invalid {}
+      }
+    }
+    if headers.contains(name) || name == "transfer-encoding" { fail store.Invalid {} }
+    let value = line[colon + 1..line.len()].clone()
+    headers.insert(move name, std.text.trim_bytes(value, |b| b == 32 || b == 9))
+  }
+  let body = raw[end + 4..raw.len()].clone()
+  if status == 204 {
+    if !body.is_empty() { fail store.Invalid {} }
+    if headers.lookup("content-length") is .Some(cl) && cl != "0" { fail store.Invalid {} }
+    return Reply { status, body }
+  }
+  let .Some(size) = headers.lookup("content-length") else { fail store.Invalid {} }
+  if size.is_empty() { fail store.Invalid {} }
+  for i in 0..size.len() {
+    if !std.text.is_ascii_digit(size.byte(i)) { fail store.Invalid {} }
+  }
+  let declared = std.num.parse_u64(size) ?? 0
+  if declared != body.len() { fail store.Invalid {} }
+  let .Some(ct_raw) = headers.lookup("content-type") else { fail store.Invalid {} }
+  let ct = std.text.ascii_lower_str(ct_raw)
+  if ct != "application/json" && !ct.starts_with("application/json;") { fail store.Invalid {} }
+  if !valid_json_text(std.bytes.of_str(body)) { fail store.Invalid {} }
+  Reply { status, body }
+}
+
+fn mcp_route_object(root: std.json.Cursor) -> McpAction {
+  let kind_res: Option<std.json.Kind> = try root.kind()
+  if kind_res != .Some(.Object) {
+    return .Respond { json: rpc_err("null", -32600, "Invalid Request.") }
+  }
+  let id_field: Option<Option<std.json.Cursor>> = try root.get_field("id")
+  let .Some(id_opt) = id_field else {
+    return .Respond { json: rpc_err("null", -32600, "Invalid Request.") }
+  }
+  let has_id = false
+  let id_raw = "null"
+  if id_opt is .Some(ic) {
+    let ik: Option<std.json.Kind> = try ic.kind()
+    match ik {
+      .Some(.Str) => {
+        let raw_opt: Option<str> = try { std.text.from_utf8_slice(ic.raw()?)? }
+        let .Some(raw_text) = raw_opt else { return .Respond { json: rpc_err("null", -32600, "Invalid id.") } }
+        has_id = true
+        id_raw = raw_text
+      },
+      .Some(.Number) => {
+        let raw_opt: Option<str> = try { std.text.from_utf8_slice(ic.raw()?)? }
+        let .Some(raw_text) = raw_opt else { return .Respond { json: rpc_err("null", -32600, "Invalid id.") } }
+        if raw_text.contains(".") || raw_text.contains("e") || raw_text.contains("E") {
+          return .Respond { json: rpc_err("null", -32600, "Invalid id.") }
+        }
+        has_id = true
+        id_raw = raw_text
+      },
+      _ => return .Respond { json: rpc_err("null", -32600, "Invalid id.") },
+    }
+  }
+
+  let ver_opt: Option<str> = try { root.field("jsonrpc")?.as_str()? }
+  let .Some(ver) = ver_opt else {
+    return .Respond { json: rpc_err(id_raw, -32600, "Invalid Request.") }
+  }
+  if ver != "2.0" {
+    return .Respond { json: rpc_err(id_raw, -32600, "Invalid Request.") }
+  }
+
+  let method_opt: Option<str> = try { root.field("method")?.as_str()? }
+  let .Some(method) = method_opt else {
+    return .Respond { json: rpc_err(id_raw, -32600, "Invalid Request.") }
+  }
+  if method.is_empty() {
+    return .Respond { json: rpc_err(id_raw, -32600, "Invalid Request.") }
+  }
+
+  let params_field: Option<Option<std.json.Cursor>> = try root.get_field("params")
+  let .Some(params_opt) = params_field else {
+    return .Respond { json: rpc_err(id_raw, -32600, "Invalid Request.") }
+  }
+  let params: Option<std.json.Cursor> = .None
+  if params_opt is .Some(pc) {
+    let pk: Option<std.json.Kind> = try pc.kind()
+    if pk != .Some(.Object) {
+      if !has_id { return .Ignore }
+      return .Respond { json: rpc_err(id_raw, -32602, "Invalid params.") }
+    }
+    params = .Some(pc)
+  }
+
+  if !has_id { return .Ignore }
+
+  if method == "initialize" {
+    return .Respond { json: rpc_ok(id_raw, mcp_initialize(params)) }
+  }
+  if method == "ping" {
+    return .Respond { json: rpc_ok(id_raw, "{}") }
+  }
+  if method == "tools/list" {
+    return .Respond { json: rpc_ok(id_raw, mcp_tools_list()) }
+  }
+  if method == "tools/call" {
+    let .Some(p) = params else { return .Respond { json: rpc_err(id_raw, -32602, "Missing params.") } }
+    return mcp_plan_tool(id_raw, p)
+  }
+  if method == "resources/list" {
+    return .Respond { json: rpc_ok(id_raw, mcp_resources_list()) }
+  }
+  if method == "resources/read" {
+    let .Some(p) = params else { return .Respond { json: rpc_err(id_raw, -32602, "Missing params.") } }
+    let uri_opt: Option<str> = try { p.field("uri")?.as_str()? }
+    let .Some(uri) = uri_opt else { return .Respond { json: rpc_err(id_raw, -32602, "Missing resource uri.") } }
+    if uri != "memd://capabilities" {
+      return .Respond { json: rpc_err(id_raw, -32602, "Unknown resource: $uri") }
+    }
+    return .ReadCapabilities { id_raw }
+  }
+  .Respond { json: rpc_err(id_raw, -32601, "Method not found: $method") }
+}
+
+fn mcp_route_line(line: str) -> McpAction {
+  let trimmed = line.trim()
+  if trimmed.is_empty() { return .Ignore }
+  let bytes = std.bytes.of_str(trimmed)
+  if !valid_json_text(bytes) {
+    return .Respond { json: rpc_err("null", -32700, "Parse error.") }
+  }
+  let root = std.json.Cursor.new(bytes)
+  let kind_res: Option<std.json.Kind> = try root.kind()
+  match kind_res {
+    .Some(.Object) => mcp_route_object(root),
+    .Some(.Array) => {
+      let cur = root
+      let actions = Vec.new<McpAction>()
+      let any_reply = false
+      loop {
+        let elem_res: Option<Option<std.json.Cursor>> = try cur.next_elem()
+        let .Some(elem_opt) = elem_res else {
+          return .Respond { json: rpc_err("null", -32600, "Invalid Request.") }
+        }
+        let .Some(elem) = elem_opt else { break }
+        let act = mcp_route_object(elem)
+        if !(act is .Ignore) { any_reply = true }
+        actions.push(move act)
+      }
+      if actions.is_empty() {
+        return .Respond { json: rpc_err("null", -32600, "Invalid Request.") }
+      }
+      if !any_reply { return .Ignore }
+      .Batch { actions }
+    },
+    _ => .Respond { json: rpc_err("null", -32600, "Invalid Request.") },
+  }
+}
