@@ -3,6 +3,45 @@ namespace memd
 // Pure Model Context Protocol (MCP) JSON-RPC 2.0 routing and tool planning.
 // Kept free of host/socket effects so every protocol rule is VM-testable.
 
+enum McpTarget {
+  Unix { socket: str },
+  Tcp { endpoint: str, addr: std.sys.SocketAddr },
+}
+
+fn parse_listen_addr(raw: str) -> Option<std.sys.SocketAddr> {
+  if raw.is_empty() { return .None }
+  for i in 0..raw.len() {
+    let b = raw.byte(i)
+    if b <= 32 || b >= 127 { return .None }
+  }
+  let parsed: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse(raw)
+  let .Some(addr) = parsed else { return .None }
+  if addr.port() == 0 { return .None }
+  .Some(addr)
+}
+
+fn parse_tcp_endpoint(raw: str) -> Option<std.sys.SocketAddr> {
+  if !raw.starts_with("tcp://") { return .None }
+  parse_listen_addr(raw[6..raw.len()].clone())
+}
+
+fn parse_serve_args(args: Vec<str>) -> Option<Option<std.sys.SocketAddr>> {
+  if args.is_empty() || args[0] != "serve" { return .None }
+  let listen: Option<std.sys.SocketAddr> = .None
+  let i: u64 = 1
+  while i < args.len() {
+    if args[i] == "--listen" && i + 1 < args.len() {
+      if listen is .Some(_) { return .None }
+      let .Some(addr) = parse_listen_addr(args[i + 1]) else { return .None }
+      listen = .Some(addr)
+      i = i + 2
+    } else {
+      return .None
+    }
+  }
+  .Some(listen)
+}
+
 enum McpAction {
   Ignore,
   Respond { json: str },
@@ -443,6 +482,76 @@ fn valid_json_text(bytes: [u8]) -> bool {
   let c = std.json.Cursor.new(bytes)
   let ok: Option<()> = try c.skip_value()
   ok.is_some() && c.at_end()
+}
+
+fn mcp_select_credential(target: McpTarget, agent: str, raw_json: str) -> Option<str> {
+  if !store.valid_agent(agent) { return .None }
+  let bytes = std.bytes.of_str(raw_json)
+  if !valid_json_text(bytes) { return .None }
+  let root = std.json.Cursor.new(bytes)
+  let root_kind: Option<std.json.Kind> = try root.kind()
+  if root_kind != .Some(.Object) { return .None }
+  let top = root
+  let seen = Set.new<str>()
+  let has_socket = false
+  let has_endpoint = false
+  let scan_ok: Option<bool> = try {
+    loop {
+      let .Some(f) = top.next_field()? else { break }
+      let k = f.key_str()?
+      if !seen.insert(k.clone()) { return .None }
+      if k == "socket" {
+        has_socket = true
+      } else if k == "endpoint" {
+        has_endpoint = true
+      } else if k != "version" && k != "tokens" {
+        return .None
+      }
+    }
+    true
+  }
+  if scan_ok != .Some(true) { return .None }
+  if has_socket == has_endpoint { return .None }
+  if !seen.contains("version") || !seen.contains("tokens") { return .None }
+  let ver_opt: Option<u64> = try { root.field("version")?.as_u64()? }
+  if ver_opt != .Some(1) { return .None }
+  match target {
+    .Unix { socket } => {
+      if !has_socket { return .None }
+      let sock_opt: Option<str> = try { root.field("socket")?.as_str()? }
+      let .Some(doc_sock) = sock_opt else { return .None }
+      if !doc_sock.starts_with("/") || doc_sock.contains("\0") || doc_sock != socket { return .None }
+    },
+    .Tcp { endpoint, .. } => {
+      if !has_endpoint { return .None }
+      let ep_opt: Option<str> = try { root.field("endpoint")?.as_str()? }
+      let .Some(doc_ep) = ep_opt else { return .None }
+      if parse_tcp_endpoint(doc_ep).is_none() || doc_ep != endpoint { return .None }
+    },
+  }
+  let tok_cur_opt: Option<std.json.Cursor> = try root.field("tokens")
+  let .Some(tok_cur) = tok_cur_opt else { return .None }
+  let tok_kind: Option<std.json.Kind> = try tok_cur.kind()
+  if tok_kind != .Some(.Array) { return .None }
+  let entries = tok_cur
+  let seen_agents = Set.new<str>()
+  let seen_tokens = Set.new<str>()
+  let matched: Option<str> = .None
+  let entries_ok: Option<bool> = try {
+    loop {
+      let .Some(elem) = entries.next_elem()? else { break }
+      if elem.kind()? != .Object { return .None }
+      if !mcp_only_args(elem, ["agent", "token"]) { return .None }
+      let .Some(a) = mcp_req_str(elem, "agent") else { return .None }
+      let .Some(t) = mcp_req_str(elem, "token") else { return .None }
+      if !store.valid_agent(a) || !hex64(t) { return .None }
+      if !seen_agents.insert(a.clone()) || !seen_tokens.insert(t.clone()) { return .None }
+      if a == agent { matched = .Some(t) }
+    }
+    true
+  }
+  if entries_ok != .Some(true) { return .None }
+  matched
 }
 
 fn parse_http_reply(raw: str) -> Reply fails { store.Invalid } {

@@ -99,17 +99,15 @@ fn dispatch(home: Home, db: store.Store, r: Request) -> Reply
   }
 }
 
-fn serve_one(home: Home, db: store.Store, fd: std.os.Fd)
+fn serve_fd(home: Home, db: store.Store, fd: std.os.Fd) -> bool
     needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { std.os.Errno } {
-  let .Some(uid) = std.os.current_euid() else { return }
-  if std.os.unix_peer(fd)?.uid() != uid { return }
   std.os.set_nonblocking(fd)?
   let reply = try {
     let r = read_request(home, fd)?
     dispatch(home, db, r)
   } catch {
-    std.os.Errno { code } if code == std.os.ETIMEDOUT => return,
+    std.os.Errno { code } if code == std.os.ETIMEDOUT => return false,
     Denied {} => { std.sys.Stdio.eprintln("memory authentication denied"); denied() },
     _ => { std.sys.Stdio.eprintln("memory invalid request"); bad("Invalid HTTP request.") },
   }
@@ -121,6 +119,46 @@ fn serve_one(home: Home, db: store.Store, fd: std.os.Fd)
   wire.push("\r\n")
   wire.push(reply.body)
   send_reply(fd, std.bytes.of_str(wire))?
+  true
+}
+
+fn serve_unix_one(home: Home, db: store.Store, fd: std.os.Fd)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.os.Errno } {
+  let .Some(uid) = std.os.current_euid() else { return }
+  if std.os.unix_peer(fd)?.uid() != uid { return }
+  let _ = serve_fd(home, db, fd)?
+}
+
+fn drain_tcp_close(fd: std.os.Fd) needs { std.os.Libc } {
+  let _ = (try std.os.shutdown_write(fd)).ok()
+  let deadline = std.perf.now_ns() + 50000000
+  let buf = [0u8; 4096]
+  let drained: u64 = 0
+  while drained < 65536 {
+    let n_opt: Option<u64> = try receive(fd, mut buf, deadline)
+    let .Some(n) = n_opt else { break }
+    if n == 0 { break }
+    drained = drained + n
+  }
+}
+
+fn accept_unix(home: Home, db: store.Store, listener: std.os.Fd)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+  let accepted: Option<std.os.Fd> = try std.os.unix_accept(listener)
+  let .Some(fd) = accepted else { return }
+  defer std.os.close_quiet(move fd)
+  let _ = (try serve_unix_one(home, db, fd)).ok()
+}
+
+fn accept_tcp(home: Home, db: store.Store, listener: std.os.Fd)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+  let accepted: Option<std.os.Fd> = try std.os.accept(listener)
+  let .Some(fd) = accepted else { return }
+  defer std.os.close_quiet(move fd)
+  if (try serve_fd(home, db, fd)).ok() == .Some(true) {
+    drain_tcp_close(fd)
+  }
 }
 
 fn path_parent(path: str) -> str fails { store.Invalid } {
@@ -153,7 +191,8 @@ fn ensure_private_dirs(root: str, target: str) needs { std.os.Libc } fails { sto
   }
 }
 
-fn run_serve() needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+fn run_serve(listen: Option<std.sys.SocketAddr>)
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { store.Invalid, std.os.Errno, std.sys.IoError, std.json.Bad, std.Malformed } {
   let root = std.sys.Env.var("MEMD_TEST_HOME") ?? ""
   let access = std.sys.Env.var("BOTD_MEM_ACCESS_FILE") ?? ""
@@ -204,13 +243,42 @@ fn run_serve() needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.
     }
   }
   let home = Home { policy: access, state: state_base, cache: cache_base }
-  let listener = std.os.unix_listen_with_mode(socket, 16, 0o600)?
-  defer std.os.close_quiet(move listener)
-  std.sys.Stdio.eprintln("serving on $socket")
-  while true {
-    let fd = std.os.unix_accept(listener)?
-    defer std.os.close_quiet(move fd)
-    let _ = (try serve_one(home, db, fd)).ok()
+  match listen {
+    .None => {
+      let listener = std.os.unix_listen_with_mode(socket, 16, 0o600)?
+      defer std.os.close_quiet(move listener)
+      std.sys.Stdio.eprintln("serving on $socket")
+      while true {
+        let fd = std.os.unix_accept(listener)?
+        defer std.os.close_quiet(move fd)
+        let _ = (try serve_unix_one(home, db, fd)).ok()
+      }
+    },
+    .Some(addr) => {
+      let tcp = std.os.tcp_listen_with(addr, std.sys.ListenOptions {})?
+      defer std.os.close_quiet(move tcp)
+      let listener = std.os.unix_listen_with_mode(socket, 16, 0o600)?
+      defer std.os.close_quiet(move listener)
+      std.os.set_nonblocking(listener)?
+      std.os.set_nonblocking(tcp)?
+      std.sys.Stdio.eprintln("serving on $socket")
+      std.sys.Stdio.eprintln("listening on tcp://${addr.text()}")
+      while true {
+        let batch = std.os.poll_batch_fd(listener.borrow(), std.os.POLLIN)
+        batch.items[1] = std.os.PollFd.new(tcp.borrow(), std.os.POLLIN)
+        let n = try { std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(2), -1)? } catch {
+          std.os.Errno { code } if code == std.os.EINTR => continue,
+          _ => ?,
+        }
+        if n <= 0 { continue }
+        if (batch.items[0].revents & std.os.POLLIN) != 0 {
+          accept_unix(home, db, listener)
+        }
+        if (batch.items[1].revents & std.os.POLLIN) != 0 {
+          accept_tcp(home, db, tcp)
+        }
+      }
+    },
   }
 }
 
@@ -279,11 +347,15 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock,
   if args.len() == 2 && args[0] == "restore" { return run_restore(args[1]) }
   if args.len() >= 1 && args[0] == "reindex" { return run_reindex(args) }
   if args.len() >= 1 && args[0] == "mcp" { return run_mcp(args) }
-  if args.len() == 1 && args[0] == "serve" {
-    return try { run_serve()?; 0 } catch {
+  if args.len() >= 1 && args[0] == "serve" {
+    let .Some(listen) = parse_serve_args(args) else {
+      std.sys.Stdio.eprintln("Usage: memd serve [--listen <ip:port>]")
+      return 2
+    }
+    return try { run_serve(listen)?; 0 } catch {
       _ => { std.sys.Stdio.eprintln("memd: check serve arguments, private test home, socket and access policy."); 1 },
     }
   }
-  std.sys.Stdio.eprintln("Usage: memd <paths|serve|backup <dest>|restore <src>|reindex [--agent <name>]|mcp [--socket <path>] [--agent <name>]>")
+  std.sys.Stdio.eprintln("Usage: memd <paths|serve [--listen <ip:port>]|backup <dest>|restore <src>|reindex [--agent <name>]|mcp [--socket <path>|--endpoint tcp://<ip>:<port>] [--agent <name>]>")
   2
 }

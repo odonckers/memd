@@ -1,0 +1,6 @@
+.git
+.blood
+.verify-artifacts
+__pycache__
+*.pyc
+.DS_Store

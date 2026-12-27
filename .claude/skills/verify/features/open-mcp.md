@@ -12,7 +12,7 @@ Open MCP lets any Model Context Protocol client (such as Claude, OpenCode, or an
 
 ## How to get to it (user POV)
 
-- Start `memd mcp --socket <path> --agent <name>` with `BOTD_MEM_SOCKET_CREDENTIALS` (or `MEMD_TEST_TOKEN`) and exchange newline-delimited JSON-RPC 2.0 messages on stdin and stdout.
+- Start `memd mcp --socket <path> --agent <name>` (or `memd mcp --endpoint tcp://<ip>:<port> --agent <name>` for a remote NAS `memd serve --listen` instance) with `BOTD_MEM_SOCKET_CREDENTIALS` (or `MEMD_MCP_TOKEN` / `MEMD_TEST_TOKEN`) and exchange newline-delimited JSON-RPC 2.0 messages on stdin and stdout.
 
 ## Driving it with ctl.sh
 
