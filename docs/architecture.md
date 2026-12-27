@@ -1,10 +1,10 @@
 # Architecture
 
-`memd` is a standalone Blood 0.0.22 memory daemon. It stores private Markdown facts per agent mind, enforces scoped access on every request, serves the HTTP over Unix socket memory protocol, and exposes an open Model Context Protocol (MCP) stdio bridge.
+`memd` is a standalone Blood 0.0.22 memory daemon. It stores private Markdown memories per agent mind, enforces scoped access on every request, serves the HTTP memory protocol over an owner-only Unix socket by default (with an explicit opt-in `--listen <ip:port>` TCP listener for NAS or container hosts), and exposes an open Model Context Protocol (MCP) stdio bridge.
 
 ## System and repository boundary
 
-`memd` owns the on-disk store, single-writer locking, HTTP over Unix socket serving, offline backup and restore, and the `memd mcp` stdio bridge. `memlib` stays separate as the thin client SDK and protocol client library. Clients connect only through the owner-only Unix socket or through `memd mcp`, never by reading `memd` files directly.
+`memd` owns the on-disk store, single-writer locking, HTTP over Unix socket and opt-in TCP serving, offline backup and restore, and the `memd mcp` stdio bridge. `memlib` stays separate as the thin client SDK and protocol client library. Clients connect only through the owner-only Unix socket, an explicitly opted-in `memd serve --listen <ip:port>` TCP listener, or `memd mcp`, never by reading `memd` files directly.
 
 ```mermaid
 flowchart LR
@@ -60,7 +60,7 @@ flowchart TB
   end
 
   subgraph daemonPkg["daemon/ (package memd, entry memd.main)"]
-    server["server.blood<br/>CLI dispatch, XDG-unified serve, socket accept loop, pre-body auth"]
+    server["server.blood<br/>CLI dispatch, XDG-unified serve, Unix + opt-in TCP poll loop, pre-body auth"]
     paths["paths.blood<br/>XDG path discovery (UTF-8 strict)"]
     policyMod["policy.blood<br/>access.json parsing and grant checks"]
     routes["routes.blood<br/>/v1/* routing and input validation"]
@@ -68,8 +68,8 @@ flowchart TB
     ranking["ranking.blood<br/>FTS5-compatible BM25 scoring and stopwords"]
     priming["priming.blood<br/>standing + cued assembly, standing_hash, context_hash"]
     socket["socket.blood<br/>3s receive deadline + separate 3s send deadline"]
-    mcpProto["mcp_protocol.blood<br/>pure JSON-RPC 2.0 + HTTP reply parsing (VM-testable)"]
-    mcpMod["mcp.blood<br/>stdio bridge and credentials reader"]
+    mcpProto["mcp_protocol.blood<br/>pure JSON-RPC 2.0, endpoint & credentials validation, HTTP reply parsing"]
+    mcpMod["mcp.blood<br/>stdio bridge (Unix socket or opt-in TCP endpoint) and credentials reader"]
   end
 
   ws --> storePkg
@@ -98,7 +98,9 @@ On reads (`list`, `prime`), `Store.load_index` validates the cache directory, `O
 
 ## Request durability and security sequence
 
-Every authenticated request passes peer UID checks, header framing checks, pre-body authorization, and a second policy reload at dispatch before touching the store. Header reading and body reading share one absolute 3-second receive deadline (partial progress never resets the clock), and sending the reply uses a separate absolute 3-second send deadline.
+Default `memd serve` binds strictly one `0600` Unix socket and zero network listeners. When `--listen <ip:port>` is explicitly passed (`std.sys.SocketAddr.parse` with `port > 0`), `memd serve` binds the TCP listener (`std.os.tcp_listen_with`) only after acquiring both the runtime directory `flock` and the `Store` (`minds/`) `flock`, keeps the local `0600` Unix socket active alongside TCP by polling both nonblocking listener FDs in one `std.os.Libc.poll` loop (`PollBatch` with 2 slots), and emits `listening on tcp://<ip:port>` on stderr.
+
+Unix socket accepts (`serve_unix_one`) verify `unix_peer(fd).uid() == current_euid()` before invoking `serve_fd`, while TCP accepts skip `unix_peer` and run the exact same `serve_fd` path: nonblocking I/O, header framing checks, constant-time SHA-256 `Policy.allows` pre-body authorization, 1 MiB body limit, and a second policy reload at dispatch before touching the store (anonymous requests are allowed only on `GET /v1/capabilities`). Header reading and body reading share one absolute 3-second receive deadline (partial progress never resets the clock), and sending the reply uses a separate absolute 3-second send deadline.
 
 Storage mutations verify the locked `minds/` `dev+ino` on each operation. Duplicate active ID scans run on mutations (`edit`, `pin`, `forget`, and `import` validation), not on `read` or `list`. Content writes (`remember`, `edit`, `pin`, `import`) replace files atomically via `0600` synced staging files; `forget` renames the active file into `forgotten/` and syncs both directories; `prime` appends one `0600` JSON line to `primings.jsonl` and syncs both file and directory.
 
@@ -137,9 +139,9 @@ sequenceDiagram
 
 ## Open MCP bridge flow
 
-`memd mcp` is a thin JSON-RPC 2.0 stdio translator supporting MCP `2025-06-18` (default), `2025-03-26` (including JSON-RPC batch arrays), and `2024-11-05`. It never opens `minds/` directly. Every tool call and resource read connects to `memd serve` over the Unix socket and validates HTTP response framing (`Content-Length`, `Content-Type: application/json`, no `Transfer-Encoding`, valid JSON) so truncated or malformed replies fail closed.
+`memd mcp` is a thin JSON-RPC 2.0 stdio translator supporting MCP `2025-06-18` (default), `2025-03-26` (including JSON-RPC batch arrays), and `2024-11-05`. It never opens `minds/` directly. Every tool call and resource read connects to `memd serve` over either the owner-only Unix socket (`--socket <path>`, default) or an explicit TCP endpoint (`--endpoint tcp://<ip>:<port>`, mutually exclusive with `--socket`, dialed with a 3s connect timeout and nonblocking 3s I/O deadlines) and validates HTTP response framing (`Content-Length`, `Content-Type: application/json`, no `Transfer-Encoding`, valid JSON) so truncated or malformed replies fail closed.
 
-Anonymous capability calls (`resources/read` for `memd://capabilities` and `tools/call` for `memory_capabilities`) skip credential reading completely. Authenticated tool calls load credentials from the `0600` `BOTD_MEM_SOCKET_CREDENTIALS` file (or `MEMD_TEST_TOKEN`). `resources/read` returns `{contents: [{uri, mimeType, text}]}` on HTTP `200` and JSON-RPC error `-32000` on non-`200` or socket failure, while `tools/call` returns `{content: [{type: "text", text}], isError}` with `isError: true` on non-`2xx` or socket/credential errors.
+Anonymous capability calls (`resources/read` for `memd://capabilities` and `tools/call` for `memory_capabilities`) skip credential reading completely. Authenticated tool calls load credentials from the `0600` `BOTD_MEM_SOCKET_CREDENTIALS` file (bound via `"socket": "/abs/path"` for Unix or `"endpoint": "tcp://<ip>:<port>"` for TCP — mutually exclusive, exact match required, failing closed on mismatch or duplicate/ambiguous grants) or from `MEMD_MCP_TOKEN` / `MEMD_TEST_TOKEN`. Protected TCP calls always require a valid bearer token. `resources/read` returns `{contents: [{uri, mimeType, text}]}` on HTTP `200` and JSON-RPC error `-32000` on non-`200` or connection failure, while `tools/call` returns `{content: [{type: "text", text}], isError}` with `isError: true` on non-`2xx` or transport/credential errors.
 
 ```mermaid
 sequenceDiagram

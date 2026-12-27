@@ -1,18 +1,19 @@
 # memd
 
-`memd` is a standalone local memory daemon written in Blood 0.0.22. It stores editable Markdown facts in private per-agent minds, enforces per-request scoped access over an owner-only Unix socket, and exposes an open Model Context Protocol (MCP) stdio bridge.
+`memd` is a standalone memory daemon written in Blood 0.0.22. It stores editable Markdown memories in private per-agent minds, enforces per-request scoped access over an owner-only Unix socket by default (with an explicit opt-in `--listen <ip:port>` TCP listener for NAS or container deployments), and exposes an open Model Context Protocol (MCP) stdio bridge.
 
 See [docs/architecture.md](docs/architecture.md) for the workspace layout, locking model, and request flows.
 
 ## Commands
 
-`memd` provides five subcommands:
+`memd` provides six subcommands:
 
 - `memd paths` prints the resolved `config`, `minds`, `log`, `index`, and `socket` paths without creating files or opening a socket.
-- `memd serve` locks the runtime directory and `minds/` directory, validates the access policy, and serves the memory HTTP/1.1 protocol on an owner-only Unix socket.
+- `memd serve [--listen <ip:port>]` locks the runtime directory and `minds/` directory, validates the access policy, and serves the memory HTTP/1.1 protocol on an owner-only `0600` Unix socket (and, only when `--listen <ip:port>` is explicitly passed, also on that TCP socket address in the same single-writer poll loop).
 - `memd backup <dest>` copies `minds/` and `primings.jsonl` offline into a new `0700` destination directory via atomic staging.
 - `memd restore <src>` preflight-validates and restores a backup offline into an empty store with `0700` directories and `0600` files.
-- `memd mcp [--socket <path>] [--agent <name>]` runs the open MCP JSON-RPC 2.0 stdio bridge against a running `memd serve` socket.
+- `memd reindex [--agent <name>]` rebuilds and verifies the per-agent `0600` local index cache offline.
+- `memd mcp [--socket <path> | --endpoint tcp://<ip>:<port>] [--agent <name>]` runs the open MCP JSON-RPC 2.0 stdio bridge against a local `memd serve` Unix socket or a remote `memd serve --listen` TCP endpoint.
 
 ## Quickstart
 
@@ -39,7 +40,7 @@ env -i HOME="$work" MEMD_TEST_HOME="$work" XDG_RUNTIME_DIR="$work" \
   "$work/memd" serve
 ```
 
-Look for `serving on <work>/botd-mem/memory.sock` on stderr. Every data endpoint checks the peer UID, reloads `access.json` before reading the request body, and checks grants again at dispatch. Only `GET /v1/capabilities` is anonymous.
+Look for `serving on <work>/botd-mem/memory.sock` on stderr. Default `memd serve` opens zero network sockets; passing `--listen <ip:port>` (for example `memd serve --listen 0.0.0.0:8787` inside an isolated NAS container or Tailscale interface) keeps the local `0600` Unix socket active, binds TCP only after locking runtime and `minds/`, and also logs `listening on tcp://<ip:port>` on stderr. Every data endpoint reloads `access.json` before reading the request body and checks grants again at dispatch (plus peer UID verification on the local Unix socket). Only `GET /v1/capabilities` is anonymous.
 
 ## Markdown fact format
 
@@ -81,7 +82,19 @@ Example MCP client configuration:
 }
 ```
 
-For local test scripts you may pass `MEMD_TEST_TOKEN` instead of `BOTD_MEM_SOCKET_CREDENTIALS`, but never both.
+For remote NAS TCP connections (`memd mcp --endpoint tcp://<ip>:<port> --agent scout`), bind the `0600` credentials file to `"endpoint"` instead of `"socket"` (the two keys are mutually exclusive and require an exact match):
+
+```json
+{
+  "version": 1,
+  "endpoint": "tcp://192.168.1.50:8787",
+  "tokens": [
+    { "agent": "scout", "token": "<64-char-hex-token>" }
+  ]
+}
+```
+
+You may also supply a direct bearer token via `MEMD_MCP_TOKEN` (or `MEMD_TEST_TOKEN` in local test scripts), but never set more than one credential environment variable at once. Protected TCP tool calls always require a valid bearer token; anonymous discovery (`memd://capabilities` and `memory_capabilities`) works without a token.
 
 `memd mcp` advertises eight tools (`memory_capabilities`, `memory_remember`, `memory_read`, `memory_edit`, `memory_pin`, `memory_forget`, `memory_recall`, `memory_prime`) and one resource (`memd://capabilities`). All tool calls go through `memd serve`, so revoking a grant in `access.json` immediately blocks MCP reads and mutations.
 
@@ -118,6 +131,20 @@ bash tests/verify.sh
 ```
 
 Set `MEMLIB_CLIENT` to the absolute path of a built `memlib` client executable to also replay the pinned exchange corpus through the client SDK.
+
+## Container & NAS deployment
+
+Build the reproducible multi-arch container image (`linux/arm64` and `linux/amd64`, verifying SHA-256 digests of Blood `0.0.22`):
+
+```sh
+docker build -f docker/Dockerfile -t memd:local .
+```
+
+To run the full two-container NAS integration suite (`memd-nas` serving `--listen 0.0.0.0:8787` on a persistent volume + `memlib-client` running `memlib` and `memd mcp --endpoint tcp://<nas-ip>:8787` across an isolated Docker bridge network):
+
+```sh
+python3 -B tests/nas_docker_test.py --memlib-dir ../memlib
+```
 
 ## License
 

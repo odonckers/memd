@@ -1,18 +1,13 @@
 namespace memd
 
 // Open Model Context Protocol (MCP) stdio bridge to `memd serve`.
-// Connects over the owner-only Unix socket so single-writer store locking
-// and per-request access policy stay intact.
+// Connects over the local owner-only Unix socket by default, or over an explicit
+// opt-in `tcp://<ip>:<port>` endpoint for remote NAS deployments, keeping
+// single-writer store locking and per-request access policy intact.
 
-struct McpConfig { socket: str, agent: str, credentials: Option<str>, token: str }
+struct McpConfig { target: McpTarget, agent: str, credentials: Option<str>, token: str }
 
-@derive(std.Json)
-struct McpCredEntry { agent: str, token: str }
-
-@derive(std.Json)
-struct McpCredDoc { version: u64, socket: str, tokens: Vec<McpCredEntry> }
-
-fn mcp_auth_header(cfg: McpConfig) -> str needs { std.os.Libc } fails { store.Invalid, std.os.Errno } {
+fn mcp_auth_header(cfg: McpConfig) -> str needs { std.os.Libc } fails { store.Invalid, std.os.Errno, std.Malformed } {
   if cfg.credentials is .Some(path) {
     let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
     let fd = std.os.open(path, flags, 0)?
@@ -31,39 +26,27 @@ fn mcp_auth_header(cfg: McpConfig) -> str needs { std.os.Libc } fails { store.In
       if bytes.len() + n > 1048576 { fail store.Invalid {} }
       bytes.push_bytes(chunk[0..n])
     }
-    let parsed: Option<McpCredDoc> = try { std.json.decode<McpCredDoc>(bytes.to_str()?)? }
-    let .Some(doc) = parsed else { fail store.Invalid {} }
-    if doc.version != 1 || doc.socket != cfg.socket { fail store.Invalid {} }
-    for entry in doc.tokens {
-      if entry.agent == cfg.agent && hex64(entry.token) {
-        return "Authorization: Bearer ${entry.token}\r\n"
-      }
+    let .Some(tok) = mcp_select_credential(cfg.target, cfg.agent, bytes.to_str()?) else {
+      fail store.Invalid {}
     }
-    fail store.Invalid {}
+    return "Authorization: Bearer $tok\r\n"
   }
   if !cfg.token.is_empty() {
     if !hex64(cfg.token) { fail store.Invalid {} }
     return "Authorization: Bearer ${cfg.token}\r\n"
   }
+  if cfg.target is .Tcp { .. } { fail store.Invalid {} }
   ""
 }
 
-fn mcp_http_exchange(cfg: McpConfig, method: str, path: str, body: str, anonymous: bool) -> Reply
+struct McpHttpCall { method: str, path: str, body: str, anonymous: bool }
+
+fn mcp_exchange_on_fd(fd: std.os.Fd, host: str, agent: str, auth: str, call: McpHttpCall) -> Reply
     needs { std.os.Libc } fails { store.Invalid, std.os.Errno, std.Malformed } {
-  let .Some(uid) = std.os.current_euid() else { fail store.Invalid {} }
-  let st = std.os.lstat(cfg.socket)?
-  if std.sys.stat_uid(st) != uid || (std.sys.stat_mode(st) & 0o170077) != 0o140000 {
-    fail store.Invalid {}
-  }
-  let auth = if anonymous { "" } else { mcp_auth_header(cfg)? }
-  if !anonymous && !store.valid_agent(cfg.agent) { fail store.Invalid {} }
-  let fd = std.os.unix_connect_nonblocking(cfg.socket)?
-  defer std.os.close_quiet(move fd)
-  if std.os.unix_peer(fd)?.uid() != uid { fail store.Invalid {} }
-  let wire = if anonymous {
-    "$method $path HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+  let wire = if call.anonymous {
+    "${call.method} ${call.path} HTTP/1.1\r\nHost: $host\r\nConnection: close\r\n\r\n"
   } else {
-    "$method $path HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nMemory-Agent: ${cfg.agent}\r\n${auth}Content-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+    "${call.method} ${call.path} HTTP/1.1\r\nHost: $host\r\nConnection: close\r\nMemory-Agent: $agent\r\n${auth}Content-Type: application/json\r\nContent-Length: ${call.body.len()}\r\n\r\n${call.body}"
   }
   send_reply(fd, std.bytes.of_str(wire))?
   let bytes = std.bytes.Bytes.new()
@@ -78,12 +61,40 @@ fn mcp_http_exchange(cfg: McpConfig, method: str, path: str, body: str, anonymou
   parse_http_reply(bytes.to_str()?)?
 }
 
+fn mcp_http_exchange(cfg: McpConfig, call: McpHttpCall) -> Reply
+    needs { std.os.Libc } fails { store.Invalid, std.os.Errno, std.Malformed } {
+  match cfg.target {
+    .Unix { socket } => {
+      let .Some(uid) = std.os.current_euid() else { fail store.Invalid {} }
+      let st = std.os.lstat(socket)?
+      if std.sys.stat_uid(st) != uid || (std.sys.stat_mode(st) & 0o170077) != 0o140000 {
+        fail store.Invalid {}
+      }
+      let auth = if call.anonymous { "" } else { mcp_auth_header(cfg)? }
+      if !call.anonymous && !store.valid_agent(cfg.agent) { fail store.Invalid {} }
+      let fd = std.os.unix_connect_nonblocking(socket)?
+      defer std.os.close_quiet(move fd)
+      if std.os.unix_peer(fd)?.uid() != uid { fail store.Invalid {} }
+      mcp_exchange_on_fd(fd, "localhost", cfg.agent, auth, call)?
+    },
+    .Tcp { addr, .. } => {
+      let auth = if call.anonymous { "" } else { mcp_auth_header(cfg)? }
+      if !call.anonymous && !store.valid_agent(cfg.agent) { fail store.Invalid {} }
+      let fd = std.os.tcp_connect_addr(addr, .Some(std.os.Timespec { sec: 3, nsec: 0 }))?
+      defer std.os.close_quiet(move fd)
+      std.os.set_nonblocking(fd)?
+      mcp_exchange_on_fd(fd, addr.text(), cfg.agent, auth, call)?
+    },
+  }
+}
+
 fn mcp_execute(cfg: McpConfig, move action: McpAction) -> Option<str> needs { std.os.Libc } {
   match move action {
     .Ignore => .None,
     .Respond { json } => .Some(json),
     .ReadCapabilities { id_raw } => {
-      let reply_res: Option<Reply> = try mcp_http_exchange(cfg, "GET", "/v1/capabilities", "", true)
+      let call = McpHttpCall { method: "GET", path: "/v1/capabilities", body: "", anonymous: true }
+      let reply_res: Option<Reply> = try mcp_http_exchange(cfg, call)
       let .Some(reply) = reply_res else {
         return .Some(rpc_err(id_raw, -32000, "Could not reach memd daemon socket."))
       }
@@ -94,7 +105,8 @@ fn mcp_execute(cfg: McpConfig, move action: McpAction) -> Option<str> needs { st
       .Some(rpc_ok(id_raw, "{\"contents\":[{\"uri\":\"memd://capabilities\",\"mimeType\":\"application/json\",\"text\":$text}]}"))
     },
     .CallTool { id_raw, method, path, body, anonymous } => {
-      let reply_res: Option<Reply> = try mcp_http_exchange(cfg, method, path, body, anonymous)
+      let call = McpHttpCall { method, path, body, anonymous }
+      let reply_res: Option<Reply> = try mcp_http_exchange(cfg, call)
       let .Some(reply) = reply_res else {
         return .Some(rpc_ok(id_raw, mcp_tool_result("{\"error\":{\"code\":\"unavailable\",\"message\":\"Could not reach memd daemon socket or credentials were rejected.\"}}", true)))
       }
@@ -117,33 +129,84 @@ fn mcp_execute(cfg: McpConfig, move action: McpAction) -> Option<str> needs { st
 }
 
 fn run_mcp(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio } {
-  let socket = std.sys.Env.var("MEMD_SOCKET") ?? ""
+  let env_socket = std.sys.Env.var("MEMD_SOCKET") ?? ""
+  let env_endpoint = std.sys.Env.var("MEMD_ENDPOINT") ?? ""
   let agent = std.sys.Env.var("MEMD_AGENT") ?? ""
+  let cli_socket: Option<str> = .None
+  let cli_endpoint: Option<str> = .None
+  let seen_agent = false
   let i: u64 = 1
   while i < args.len() {
     if args[i] == "--socket" && i + 1 < args.len() {
-      socket = args[i + 1].clone()
+      if cli_socket is .Some(_) || cli_endpoint is .Some(_) {
+        std.sys.Stdio.eprintln("Usage: memd mcp [--socket <path> | --endpoint tcp://<ip>:<port>] [--agent <name>]")
+        return 2
+      }
+      cli_socket = .Some(args[i + 1].clone())
+      i = i + 2
+    } else if args[i] == "--endpoint" && i + 1 < args.len() {
+      if cli_endpoint is .Some(_) || cli_socket is .Some(_) {
+        std.sys.Stdio.eprintln("Usage: memd mcp [--socket <path> | --endpoint tcp://<ip>:<port>] [--agent <name>]")
+        return 2
+      }
+      cli_endpoint = .Some(args[i + 1].clone())
       i = i + 2
     } else if args[i] == "--agent" && i + 1 < args.len() {
+      if seen_agent {
+        std.sys.Stdio.eprintln("Usage: memd mcp [--socket <path> | --endpoint tcp://<ip>:<port>] [--agent <name>]")
+        return 2
+      }
+      seen_agent = true
       agent = args[i + 1].clone()
       i = i + 2
     } else {
-      std.sys.Stdio.eprintln("Usage: memd mcp [--socket <path>] [--agent <name>]")
+      std.sys.Stdio.eprintln("Usage: memd mcp [--socket <path> | --endpoint tcp://<ip>:<port>] [--agent <name>]")
       return 2
     }
   }
-  if socket.is_empty() {
-    let resolved: Option<Paths> = try resolve_paths()
-    let .Some(p) = resolved else { return 1 }
-    socket = p.socket
-  }
-  let credentials = std.sys.Env.var("BOTD_MEM_SOCKET_CREDENTIALS")
-  let token = std.sys.Env.var("MEMD_TEST_TOKEN") ?? ""
-  if credentials is .Some(_) && !token.is_empty() {
-    std.sys.Stdio.eprintln("memd mcp: set either BOTD_MEM_SOCKET_CREDENTIALS or MEMD_TEST_TOKEN, not both")
+  if (!env_socket.is_empty() && !env_endpoint.is_empty()) ||
+     (cli_socket is .Some(_) && !env_endpoint.is_empty()) ||
+     (cli_endpoint is .Some(_) && !env_socket.is_empty()) {
+    std.sys.Stdio.eprintln("memd mcp: specify either --socket or --endpoint, not both")
     return 2
   }
-  let cfg = McpConfig { socket, agent, credentials, token }
+  let target: McpTarget = if cli_endpoint is .Some(ep) {
+    let .Some(addr) = parse_tcp_endpoint(ep) else {
+      std.sys.Stdio.eprintln("memd mcp: invalid --endpoint (expected tcp://<ip>:<port> with port > 0)")
+      return 2
+    }
+    .Tcp { endpoint: ep, addr }
+  } else if cli_socket is .Some(sock) {
+    if sock.is_empty() {
+      std.sys.Stdio.eprintln("memd mcp: invalid --socket")
+      return 2
+    }
+    .Unix { socket: sock }
+  } else if !env_endpoint.is_empty() {
+    let .Some(addr) = parse_tcp_endpoint(env_endpoint) else {
+      std.sys.Stdio.eprintln("memd mcp: invalid MEMD_ENDPOINT (expected tcp://<ip>:<port> with port > 0)")
+      return 2
+    }
+    .Tcp { endpoint: env_endpoint, addr }
+  } else if !env_socket.is_empty() {
+    .Unix { socket: env_socket }
+  } else {
+    let resolved: Option<Paths> = try resolve_paths()
+    let .Some(p) = resolved else { return 1 }
+    .Unix { socket: p.socket }
+  }
+  let credentials = std.sys.Env.var("BOTD_MEM_SOCKET_CREDENTIALS")
+  let mcp_token = std.sys.Env.var("MEMD_MCP_TOKEN") ?? ""
+  let test_token = std.sys.Env.var("MEMD_TEST_TOKEN") ?? ""
+  let sources: u64 = (if credentials is .Some(_) { 1 } else { 0 }) +
+                     (if !mcp_token.is_empty() { 1 } else { 0 }) +
+                     (if !test_token.is_empty() { 1 } else { 0 })
+  if sources > 1 {
+    std.sys.Stdio.eprintln("memd mcp: set at most one of BOTD_MEM_SOCKET_CREDENTIALS, MEMD_MCP_TOKEN, or MEMD_TEST_TOKEN")
+    return 2
+  }
+  let token = if !mcp_token.is_empty() { mcp_token } else { test_token }
+  let cfg = McpConfig { target, agent, credentials, token }
   let reader = std.io.StdinLineReader.new(std.io.Options.bounded(1048576))
   let writer = std.io.StdoutWriter.new()
   loop {

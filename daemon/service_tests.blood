@@ -167,3 +167,89 @@ test "priming XML escapes attribute values for defense-in-depth" {
   assert filled.layer.text.contains("source=\"R&amp;D&quot;&lt;&apos;\"")
   assert filled.layer.text.contains("a &amp; b &lt; c")
 }
+
+test "TCP listen and MCP endpoint parsing validates IPv4, IPv6, port > 0, and rejects invalid hosts" {
+  let v4 = parse_tcp_endpoint("tcp://127.0.0.1:8787")
+  assert v4 is .Some(a4) && a4.port() == 8787 && a4.text() == "127.0.0.1:8787"
+  let any4 = parse_tcp_endpoint("tcp://0.0.0.0:1")
+  assert any4 is .Some(aa) && aa.port() == 1
+  let v6 = parse_tcp_endpoint("tcp://[::1]:65535")
+  assert v6 is .Some(a6) && a6.port() == 65535 && a6.text() == "[::1]:65535"
+
+  let bad_endpoints: Vec<str> = [
+    "",
+    "127.0.0.1:8787",
+    "http://127.0.0.1:8787",
+    "TCP://127.0.0.1:8787",
+    "unix:///tmp/memory.sock",
+    "tcp://",
+    "tcp://127.0.0.1:0",
+    "tcp://0.0.0.0:0",
+    "tcp://[::1]:0",
+    "tcp://localhost:8787",
+    "tcp://nas.local:8787",
+    "tcp://127.0.0.1",
+    "tcp://:8787",
+    "tcp://127.0.0.1:65536",
+    "tcp://127.0.0.1:-1",
+    "tcp://127.0.0.1:8787/",
+    "tcp://127.0.0.1:8787?x=1",
+    " tcp://127.0.0.1:8787",
+    "tcp://127.0.0.1:8787 ",
+  ]
+  for ep in bad_endpoints {
+    assert parse_tcp_endpoint(ep).is_none()
+  }
+
+  assert parse_serve_args(["serve"]) == .Some(.None)
+  let serve_tcp = parse_serve_args(["serve", "--listen", "127.0.0.1:8787"])
+  assert serve_tcp is .Some(.Some(sa)) && sa.port() == 8787
+  assert parse_serve_args(["serve", "--listen", "127.0.0.1:0"]).is_none()
+  assert parse_serve_args(["serve", "--listen", "localhost:8787"]).is_none()
+  assert parse_serve_args(["serve", "--listen"]).is_none()
+  assert parse_serve_args(["serve", "--unknown"]).is_none()
+  assert parse_serve_args(["serve", "--listen", "127.0.0.1:8787", "--listen", "127.0.0.1:8788"]).is_none()
+}
+
+test "MCP credentials file binding enforces exact Unix or TCP match and rejects ambiguity" {
+  let tok1 = "abababababababababababababababababababababababababababababababab"
+  let tok2 = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+  let .Some(addr) = parse_tcp_endpoint("tcp://192.168.1.50:8787") else { assert false; return }
+  let tcp_target = McpTarget.Tcp { endpoint: "tcp://192.168.1.50:8787", addr }
+  let unix_target = McpTarget.Unix { socket: "/tmp/botd-mem/memory.sock" }
+
+  let valid_tcp = "{\"version\":1,\"endpoint\":\"tcp://192.168.1.50:8787\",\"tokens\":[{\"agent\":\"scout\",\"token\":\"$tok1\"},{\"agent\":\"pip\",\"token\":\"$tok2\"}]}"
+  assert mcp_select_credential(tcp_target, "scout", valid_tcp) == .Some(tok1.clone())
+  assert mcp_select_credential(tcp_target, "pip", valid_tcp) == .Some(tok2.clone())
+  assert mcp_select_credential(tcp_target, "chief", valid_tcp).is_none()
+  assert mcp_select_credential(unix_target, "scout", valid_tcp).is_none()
+
+  let valid_unix = "{\"version\":1,\"socket\":\"/tmp/botd-mem/memory.sock\",\"tokens\":[{\"agent\":\"scout\",\"token\":\"$tok1\"}]}"
+  assert mcp_select_credential(unix_target, "scout", valid_unix) == .Some(tok1.clone())
+  assert mcp_select_credential(tcp_target, "scout", valid_unix).is_none()
+
+  let bad_docs: Vec<str> = [
+    // Both socket and endpoint (ambiguous)
+    "{\"version\":1,\"socket\":\"/tmp/botd-mem/memory.sock\",\"endpoint\":\"tcp://192.168.1.50:8787\",\"tokens\":[{\"agent\":\"scout\",\"token\":\"$tok1\"}]}",
+    // Neither socket nor endpoint
+    "{\"version\":1,\"tokens\":[{\"agent\":\"scout\",\"token\":\"$tok1\"}]}",
+    // Wrong TCP port / mismatch
+    "{\"version\":1,\"endpoint\":\"tcp://192.168.1.50:8788\",\"tokens\":[{\"agent\":\"scout\",\"token\":\"$tok1\"}]}",
+    // Port 0 endpoint
+    "{\"version\":1,\"endpoint\":\"tcp://192.168.1.50:0\",\"tokens\":[{\"agent\":\"scout\",\"token\":\"$tok1\"}]}",
+    // Duplicate agent entries (ambiguous)
+    "{\"version\":1,\"endpoint\":\"tcp://192.168.1.50:8787\",\"tokens\":[{\"agent\":\"scout\",\"token\":\"$tok1\"},{\"agent\":\"scout\",\"token\":\"$tok2\"}]}",
+    // Duplicate token across agents (ambiguous)
+    "{\"version\":1,\"endpoint\":\"tcp://192.168.1.50:8787\",\"tokens\":[{\"agent\":\"scout\",\"token\":\"$tok1\"},{\"agent\":\"pip\",\"token\":\"$tok1\"}]}",
+    // Wrong version
+    "{\"version\":2,\"endpoint\":\"tcp://192.168.1.50:8787\",\"tokens\":[{\"agent\":\"scout\",\"token\":\"$tok1\"}]}",
+    // Unknown top-level field
+    "{\"version\":1,\"endpoint\":\"tcp://192.168.1.50:8787\",\"extra\":1,\"tokens\":[{\"agent\":\"scout\",\"token\":\"$tok1\"}]}",
+    // Reserved agent 'person'
+    "{\"version\":1,\"endpoint\":\"tcp://192.168.1.50:8787\",\"tokens\":[{\"agent\":\"person\",\"token\":\"$tok1\"}]}",
+  ]
+  for doc in bad_docs {
+    assert mcp_select_credential(tcp_target, "scout", doc).is_none()
+    assert mcp_select_credential(unix_target, "scout", doc).is_none()
+  }
+}
