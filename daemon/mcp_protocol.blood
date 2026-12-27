@@ -25,23 +25,6 @@ fn parse_tcp_endpoint(raw: str) -> Option<std.sys.SocketAddr> {
   parse_listen_addr(raw[6..raw.len()].clone())
 }
 
-fn parse_serve_args(args: Vec<str>) -> Option<Option<std.sys.SocketAddr>> {
-  if args.is_empty() || args[0] != "serve" { return .None }
-  let listen: Option<std.sys.SocketAddr> = .None
-  let i: u64 = 1
-  while i < args.len() {
-    if args[i] == "--listen" && i + 1 < args.len() {
-      if listen is .Some(_) { return .None }
-      let .Some(addr) = parse_listen_addr(args[i + 1]) else { return .None }
-      listen = .Some(addr)
-      i = i + 2
-    } else {
-      return .None
-    }
-  }
-  .Some(listen)
-}
-
 enum McpAction {
   Ignore,
   Respond { json: str },

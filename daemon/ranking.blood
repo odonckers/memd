@@ -104,11 +104,34 @@ fn convert_postings(src: Map<str, Vec<store.Posting>>) -> Map<str, Vec<Posting>>
   out
 }
 
+struct ScopeFilter {
+  audience_id: Option<str> = .None,
+  channel_id: Option<str> = .None,
+}
+
+fn record_visible_for_scope(r: store.Fact, scope: ScopeFilter) -> bool {
+  if scope.audience_id is .Some(req_aud) {
+    if r.audience_id is .Some(rec_aud) && rec_aud != req_aud {
+      return false
+    }
+  }
+  if scope.channel_id is .Some(req_ch) {
+    if r.channel_id is .Some(rec_ch) && rec_ch != req_ch {
+      return false
+    }
+  }
+  true
+}
+
 fn index_from_cached(move cached: store.CachedIndex) -> Index {
   index_from_cached_with_options(move cached, SearchOptions {})
 }
 
 fn index_from_cached_with_options(move cached: store.CachedIndex, opts: SearchOptions) -> Index {
+  index_from_cached_scoped(move cached, opts, ScopeFilter {})
+}
+
+fn index_from_cached_scoped(move cached: store.CachedIndex, opts: SearchOptions, scope: ScopeFilter) -> Index {
   let episodes = Map.new<str, Option<str>>()
   for r in cached.records {
     if r.kind == "episode" && r.status != "superseded" {
@@ -117,7 +140,9 @@ fn index_from_cached_with_options(move cached: store.CachedIndex, opts: SearchOp
   }
   let excluded = Set.new<str>()
   for r in cached.records {
-    if !record_visible_for_options(r, opts) { let _ = excluded.insert(r.id.clone()) }
+    if !record_visible_for_options(r, opts) || !record_visible_for_scope(r, scope) {
+      let _ = excluded.insert(r.id.clone())
+    }
     for source in r.derived_from {
       if episodes.lookup(source) != .Some(r.audience_id.clone()) {
         let _ = excluded.insert(r.id.clone())

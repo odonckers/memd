@@ -30,19 +30,25 @@ fn xdg(env: Map<str, str>, name: str, home: str, fallback: str) -> str {
   join_path(home, fallback)
 }
 
+fn read_utf8_env_opt(name: str) -> Option<str> needs { std.sys.Env, std.sys.Stdio } fails { store.Invalid } {
+  let .Some(raw) = std.sys.Env.var_bytes(name) else { return .None }
+  let decoded: Option<str> = try raw.to_str()
+  let .Some(value) = decoded else {
+    std.sys.Stdio.eprintln("memd: $name must be valid UTF-8")
+    fail store.Invalid {}
+  }
+  .Some(value)
+}
+
 fn resolve_paths() -> Paths needs { std.sys.Env, std.sys.Stdio } fails { store.Invalid } {
   // Env.var conflates invalid UTF-8 with an unset override.
   let env = Map.new<str, str>()
   let names: Vec<str> = ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
                          "XDG_CACHE_HOME", "XDG_RUNTIME_DIR"]
   for name in names {
-    let .Some(raw) = std.sys.Env.var_bytes(name) else { continue }
-    let decoded: Option<str> = try raw.to_str()
-    let .Some(value) = decoded else {
-      std.sys.Stdio.eprintln("memd: $name must be valid UTF-8")
-      fail store.Invalid {}
+    if read_utf8_env_opt(name)? is .Some(value) {
+      env.insert(name.clone(), move value)
     }
-    env.insert(name.clone(), move value)
   }
   let .Some(home) = env.lookup("HOME") else {
     std.sys.Stdio.eprintln("memd: HOME is not set")
@@ -66,6 +72,35 @@ fn resolve_paths() -> Paths needs { std.sys.Env, std.sys.Stdio } fails { store.I
     socket,
     state_home,
   }
+}
+
+fn resolve_paths_with_overrides(data_dir: Option<str>, socket_override: Option<str>) -> Paths
+    needs { std.sys.Env, std.sys.Stdio } fails { store.Invalid } {
+  let p = match data_dir {
+    .Some(raw_dir) => {
+      let base = strip_trailing_slashes(raw_dir)
+      let state_home = join_path(base, "state")
+      let state = join_path(state_home, "botd-mem")
+      let runtime = read_utf8_env_opt("XDG_RUNTIME_DIR")? ?? ""
+      let socket = if runtime.starts_with("/") { join_path(runtime, "botd-mem/memory.sock") }
+        else { "$state/run/memory.sock" }
+      Paths {
+        config: join_path(base, "config.toml"),
+        minds: join_path(base, "minds"),
+        log: "$state/primings.jsonl",
+        clocks: "$state/clocks",
+        working_self: "$state/working-self",
+        index: join_path(base, "cache/botd-mem/index.db"),
+        socket,
+        state_home,
+      }
+    },
+    .None => resolve_paths()?,
+  }
+  if socket_override is .Some(sock) {
+    p.socket = strip_trailing_slashes(sock)
+  }
+  p
 }
 
 fn show_paths() -> u8 needs { std.sys.Env, std.sys.Stdio } {

@@ -201,9 +201,10 @@ test "TCP listen and MCP endpoint parsing validates IPv4, IPv6, port > 0, and re
     assert parse_tcp_endpoint(ep).is_none()
   }
 
-  assert parse_serve_args(["serve"]) == .Some(.None)
+  assert parse_serve_args(["serve"]) == .Some(ServeArgs {})
   let serve_tcp = parse_serve_args(["serve", "--listen", "127.0.0.1:8787"])
-  assert serve_tcp is .Some(.Some(sa)) && sa.port() == 8787
+  assert serve_tcp is .Some(sa) && sa.listen is .Some(addr) && addr.port() == 8787 &&
+    sa.socket.is_none() && sa.access_file.is_none() && sa.data_dir.is_none()
   assert parse_serve_args(["serve", "--listen", "127.0.0.1:0"]).is_none()
   assert parse_serve_args(["serve", "--listen", "localhost:8787"]).is_none()
   assert parse_serve_args(["serve", "--listen"]).is_none()
@@ -683,4 +684,135 @@ test "open MCP plans memory_triggers, memory_dream, memory_working_self, and Pha
     let act = mcp_route_line(raw)
     assert act is .Respond { json } && json.contains("-32602")
   }
+}
+
+test "parse_serve_args parses standalone flags --socket, --listen, --access-file, and --data-dir strictly" {
+  let full = parse_serve_args([
+    "serve",
+    "--socket", "/run/botd-mem/memory.sock",
+    "--listen", "127.0.0.1:8787",
+    "--access-file", "/etc/botd-mem/access.json",
+    "--data-dir", "/var/lib/botd-mem/",
+  ])
+  assert full is .Some(cfg) &&
+    cfg.socket == .Some("/run/botd-mem/memory.sock") &&
+    cfg.listen is .Some(a) && a.port() == 8787 &&
+    cfg.access_file == .Some("/etc/botd-mem/access.json") &&
+    cfg.data_dir == .Some("/var/lib/botd-mem")
+
+  let bad_cases: Vec<Vec<str>> = [
+    ["not-serve"],
+    ["serve", "--socket"],
+    ["serve", "--socket", "relative.sock"],
+    ["serve", "--socket", "/"],
+    ["serve", "--socket", "/tmp/../memory.sock"],
+    ["serve", "--socket", "/tmp/a.sock", "--socket", "/tmp/b.sock"],
+    ["serve", "--access-file"],
+    ["serve", "--access-file", "access.json"],
+    ["serve", "--access-file", "/tmp/a.json", "--access-file", "/tmp/b.json"],
+    ["serve", "--data-dir"],
+    ["serve", "--data-dir", "./data"],
+    ["serve", "--data-dir", "/var/lib/a", "--data-dir", "/var/lib/b"],
+  ]
+  for args in bad_cases {
+    assert parse_serve_args(args).is_none()
+  }
+}
+
+test "policy accepts both prime and prime_with_person grants and denies unauthorized minds or tokens" {
+  let tok_a = "abababababababababababababababababababababababababababababababab"
+  let tok_b = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+  let wrong_tok = "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef"
+  let pol = Policy {
+    version: 1,
+    grants: [
+      Grant { agent: "scout", token_sha256: digest(tok_a), expires: 1000, calls: ["prime", "list"] },
+      Grant { agent: "pip", token_sha256: digest(tok_b), expires: 1000, calls: ["prime_with_person"] },
+    ],
+  }
+  assert pol.valid()
+  // "prime" grant authorizes both "prime" and "prime_with_person"
+  assert pol.allows("scout", tok_a, "prime", 500)
+  assert pol.allows("scout", tok_a, "prime_with_person", 500)
+  assert pol.allows("scout", tok_a, "list", 500)
+  assert !pol.allows("scout", tok_a, "remember", 500)
+  // "prime_with_person" grant also authorizes both "prime" and "prime_with_person"
+  assert pol.allows("pip", tok_b, "prime", 500)
+  assert pol.allows("pip", tok_b, "prime_with_person", 500)
+  assert !pol.allows("pip", tok_b, "list", 500)
+  // Unauthorized minds, mismatched tokens, expired grants, and unknown call names are denied
+  assert !pol.allows("chief", tok_a, "prime", 500)
+  assert !pol.allows("scout", tok_b, "prime", 500)
+  assert !pol.allows("scout", wrong_tok, "prime", 500)
+  assert !pol.allows("scout", tok_a, "prime", 1000)
+
+  let bad_pol = Policy {
+    version: 1,
+    grants: [Grant { agent: "scout", token_sha256: digest(tok_a), expires: 1000, calls: ["prime_bogus"] }],
+  }
+  assert !bad_pol.valid()
+  assert !bad_pol.allows("scout", tok_a, "prime", 500)
+}
+
+test "priming enforces audience_id and channel_id isolation and deterministic standing/cued budgets" {
+  let stamp = "2026-12-27T00:00:00Z"
+  let ch_a = "01938a6e-7c2b-7f3d-9e41-0000000000aa"
+  let ch_b = "01938a6e-7c2b-7f3d-9e41-0000000000bb"
+  let id_pin_global = "01938a6e-7c2b-7f3d-9e41-000000000001"
+  let id_pin_aud_a = "01938a6e-7c2b-7f3d-9e41-000000000002"
+  let id_pin_aud_b = "01938a6e-7c2b-7f3d-9e41-000000000003"
+  let id_cued_global = "01938a6e-7c2b-7f3d-9e41-000000000004"
+  let id_cued_aud_a_ch_a = "01938a6e-7c2b-7f3d-9e41-000000000005"
+  let id_cued_aud_a_ch_b = "01938a6e-7c2b-7f3d-9e41-000000000006"
+  let id_cued_aud_b_ch_a = "01938a6e-7c2b-7f3d-9e41-000000000007"
+  let id_trig_aud_b = "01938a6e-7c2b-7f3d-9e41-000000000008"
+
+  let recs: Vec<store.Fact> = [
+    store.Fact { id: id_pin_global.clone(), mind: "scout", content: "Global safety rule.", recorded_at: stamp.clone(), updated_at: stamp.clone(), pinned: true },
+    store.Fact { id: id_pin_aud_a.clone(), mind: "scout", content: "Audience alpha standing rule.", recorded_at: stamp.clone(), updated_at: stamp.clone(), pinned: true, audience_id: .Some("aud-a") },
+    store.Fact { id: id_pin_aud_b.clone(), mind: "scout", content: "Audience beta secret standing rule.", recorded_at: stamp.clone(), updated_at: stamp.clone(), pinned: true, audience_id: .Some("aud-b") },
+    store.Fact { id: id_cued_global.clone(), mind: "scout", content: "Shared orchard deployment note.", recorded_at: stamp.clone(), updated_at: stamp.clone() },
+    store.Fact { id: id_cued_aud_a_ch_a.clone(), mind: "scout", content: "Alpha channel-a orchard deployment note.", recorded_at: stamp.clone(), updated_at: stamp.clone(), audience_id: .Some("aud-a"), channel_id: .Some(ch_a.clone()) },
+    store.Fact { id: id_cued_aud_a_ch_b.clone(), mind: "scout", content: "Alpha channel-b orchard deployment note.", recorded_at: stamp.clone(), updated_at: stamp.clone(), audience_id: .Some("aud-a"), channel_id: .Some(ch_b.clone()) },
+    store.Fact { id: id_cued_aud_b_ch_a.clone(), mind: "scout", content: "Beta channel-a secret orchard deployment note.", recorded_at: stamp.clone(), updated_at: stamp.clone(), audience_id: .Some("aud-b"), channel_id: .Some(ch_a.clone()) },
+    store.Fact { id: id_trig_aud_b.clone(), mind: "scout", content: "Beta secret trigger runbook.", recorded_at: stamp.clone(), updated_at: stamp.clone(), kind: "skill", trigger: ["orchard"], audience_id: .Some("aud-b") },
+  ]
+  let cached = store.build_cached_index("scout", [], recs)
+
+  // Scoped to aud-a + ch_a: includes global + aud-a/ch_a; ZERO bleed from aud-b or ch_b
+  let scope_a = ScopeFilter { audience_id: .Some("aud-a"), channel_id: .Some(ch_a.clone()) }
+  let idx_a = index_from_cached_scoped(cached.clone(), SearchOptions {}, scope_a)
+  let planned_a = plan_prime(idx_a, "orchard deployment", store.Cues {}, [], 0, SearchOptions {}, 1500, 1500, 0)
+
+  let standing_ids = Vec.new<str>()
+  for it in planned_a.standing.layer.items { standing_ids.push(it.id.clone()) }
+  assert standing_ids.contains(id_pin_global) && standing_ids.contains(id_pin_aud_a)
+  assert !standing_ids.contains(id_pin_aud_b)
+
+  let cued_ids = Vec.new<str>()
+  for it in planned_a.cued.layer.items { cued_ids.push(it.id.clone()) }
+  assert cued_ids.contains(id_cued_global) && cued_ids.contains(id_cued_aud_a_ch_a)
+  assert !cued_ids.contains(id_cued_aud_a_ch_b)
+  assert !cued_ids.contains(id_cued_aud_b_ch_a)
+  assert !cued_ids.contains(id_trig_aud_b)
+
+  // Tight standing & cued budgets drop excess items deterministically and count left_out accurately
+  let idx_budget = index_from_cached_scoped(cached.clone(), SearchOptions {}, ScopeFilter { audience_id: .Some("aud-a"), channel_id: .Some(ch_a.clone()) })
+  let first_standing_cost = planned_a.standing.layer.items[0].tokens
+  let first_cued_cost = planned_a.cued.layer.items[0].tokens
+  let tight1 = plan_prime(idx_budget, "orchard deployment", store.Cues {}, [], 0, SearchOptions {}, first_standing_cost, first_cued_cost, 0)
+  assert tight1.standing.layer.items.len() == 1 && tight1.standing.left == 1
+  assert tight1.cued.layer.items.len() == 1 && tight1.cued.left == 1
+
+  // Re-running with identical inputs produces identical deterministic order and budgets
+  let idx_budget2 = index_from_cached_scoped(cached.clone(), SearchOptions {}, ScopeFilter { audience_id: .Some("aud-a"), channel_id: .Some(ch_a) })
+  let tight2 = plan_prime(idx_budget2, "orchard deployment", store.Cues {}, [], 0, SearchOptions {}, first_standing_cost, first_cued_cost, 0)
+  assert tight1.standing.layer.items[0].id == tight2.standing.layer.items[0].id
+  assert tight1.cued.layer.items[0].id == tight2.cued.layer.items[0].id
+
+  // Pure deadline comparator check
+  assert !budget_expired_at(100, .None)
+  assert !budget_expired_at(99, .Some(100))
+  assert budget_expired_at(100, .Some(100))
+  assert budget_expired_at(101, .Some(100))
 }
