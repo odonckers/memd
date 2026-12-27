@@ -319,6 +319,8 @@ pub fn restore(minds: str, log_path: str, clocks_dir: str, src: str) needs { std
 
   let clocks_committed = false
   let log_committed = false
+  let staging_clocks = false
+  let staging_log = false
   let ok: Option<()> = try {
     if has_src_clocks {
       ensure_parents(clocks_parent)?
@@ -327,11 +329,13 @@ pub fn restore(minds: str, log_path: str, clocks_dir: str, src: str) needs { std
         check_real_dir(clocks_dir)?
         if !mutation_entries(clocks_dir)?.is_empty() { fail Invalid {} }
       }
+      staging_clocks = true
       copy_tree(src_clocks, clocks_stage)?
     }
     if has_src_log {
       ensure_parents(log_dir)?
       if present(log_path)? || present(log_stage)? { fail Invalid {} }
+      staging_log = true
       copy_file_synced(src_log, log_stage)?
     }
     copy_tree(src_minds, minds)?
@@ -349,11 +353,11 @@ pub fn restore(minds: str, log_path: str, clocks_dir: str, src: str) needs { std
   }
   if ok.is_none() {
     clear_dir_children(minds)
-    let _ = try std.os.remove_all(clocks_stage)
+    if staging_clocks && !clocks_committed { let _ = try std.os.remove_all(clocks_stage) }
     if clocks_committed {
       let _ = try std.os.remove_all(clocks_dir)
     }
-    std.os.unlink_quiet(log_stage)
+    if staging_log && !log_committed { std.os.unlink_quiet(log_stage) }
     if log_committed {
       std.os.unlink_quiet(log_path)
     }

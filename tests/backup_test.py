@@ -2,6 +2,8 @@
 from contextlib import ExitStack
 import json
 import os
+import resource
+import signal
 import subprocess
 import sys
 
@@ -49,7 +51,26 @@ def start_with_env(stack, root, extra_env):
     raise TimeoutError(sock)
 
 
+def limit_restore():
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (2048, 2048))
+
+
 with ExitStack() as outer:
+    for name in ("clocks.staging", "working-self.staging"):
+        home = make_root(outer)
+        src = home / ".local/state/botd-mem" / name
+        note = src / "minds/scout/note.md"
+        note.parent.mkdir(mode=0o700, parents=True)
+        for directory in (src, src / "minds"):
+            directory.chmod(0o700)
+        content = b"x" * 5000
+        note.write_bytes(content)
+        note.chmod(0o600)
+        result = subprocess.run([SERVER, "restore", str(src)], env={"HOME": str(home)},
+                                preexec_fn=limit_restore, capture_output=True, timeout=5)
+        assert result.returncode == 1 and note.read_bytes() == content
+        assert run_cmd(home, "restore", src).returncode == 0
     source = make_root(outer)
     target = make_root(outer)
     policy(source, AGENT, ["remember", "forget", "prime_with_person", "read"], TOKEN)
