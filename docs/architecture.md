@@ -17,13 +17,14 @@ flowchart LR
   subgraph memd["memd repository (Blood 0.0.22)"]
     bridge["memd mcp (stdio JSON-RPC 2.0)"]
     daemon["memd serve (Unix socket HTTP/1.1)"]
-    offline["memd backup / restore"]
-    store["store package (Markdown + flock)"]
+    offline["memd backup / restore / reindex"]
+    store["store package (Markdown + flock + index cache)"]
   end
 
   subgraph Disk["Owner-only local filesystem (0700 / 0600)"]
     policy["access.json (0600)"]
     minds["minds/{agent}/*.md + forgotten/"]
+    cache["cache/index/{agent}.idx (0600, rebuildable)"]
     log["primings.jsonl (0600)"]
     sock["memory.sock (0600)"]
   end
@@ -51,8 +52,9 @@ flowchart TB
   subgraph storePkg["store/ (package store)"]
     owner["owner.blood<br/>Store linear handle, flock, path checks"]
     files["files.blood<br/>0600 reads, lossless dir scan, atomic save"]
-    markdown["markdown.blood<br/>Canonical TOML front matter + RFC3339 timestamps"]
-    ops["operations.blood<br/>remember, read, edit, pin, forget, export, import"]
+    markdown["markdown.blood<br/>7 memory kinds, full v1 TOML front matter + RFC3339 timestamps"]
+    ops["operations.blood<br/>remember_record, patch, read, pin, forget, export, import"]
+    indexCache["index_cache.blood<br/>rebuildable 0600 index cache, fingerprint, shared tokenizer"]
     decisions["decisions.blood<br/>primings.jsonl append, sync, torn-line recovery"]
     backup["backup.blood<br/>preflighted, streaming, staged offline backup and restore"]
   end
@@ -77,15 +79,22 @@ flowchart TB
 
 The `store` package holds linear ownership (`pub linear struct Store`) of the locked `minds/` directory and every durable file operation. The `daemon` package owns CLI subcommands, unified XDG path resolution (`paths`, `serve`, `backup`, `restore`, and `mcp` all resolve through `resolve_paths()`), socket framing, authentication, BM25 ranking, priming assembly, and MCP translation.
 
-## Supported canonical Markdown fact subset
+## Supported canonical Markdown memory subset
 
-`store/markdown.blood` accepts only a strict canonical subset of TOML-front-matter Markdown (UTF-8, max 1 MiB, trailing newline):
+`store/markdown.blood` supports all 7 typed memory kinds (`fact`, `episode`, `intent`, `skill`, `trait`, `narrative`, `belief`) in strict canonical TOML-front-matter Markdown (UTF-8, max 1 MiB, trailing newline):
 
-- **Agent-written facts** (`written_by = "agent"`, `source_type = "inferred"`): `+++` front matter with exact keys in order (`id`, `kind = "fact"`, `recorded_at` RFC 3339 timestamp, `written_by = "agent"`, `source_type = "inferred"`, `pinned`, `subject_ids = []`), closing `+++`, and UTF-8 content.
-- **Person-written notes** (`written_by = "person"`, `source_type = "user_stated"`): `+++` front matter with `kind = "fact"`, `id`, `recorded_at`, and optional `pinned`, closing `+++`, and UTF-8 content.
-- **Minimal import notes** (`POST /v1/import`): `+++` front matter containing only `kind = "fact"`, which receives a deterministic RFC 9562 UUIDv5 ID from `botmemd:import/{agent}/{path}`.
+- **Plain agent-written facts** (`kind = "fact"`, `written_by = "agent"`, `source_type = "inferred"`, no extra metadata): exact legacy `+++` header order (`id`, `kind`, `recorded_at`, `written_by`, `source_type`, `pinned`, `subject_ids = []`), kept byte-for-byte compatible on disk and emitting `payload: {}` on the wire.
+- **Typed and metadata-rich records**: canonical `+++` front matter with `id`, `kind`, `recorded_at`, `written_by`, `source_type`, `pinned`, `subject_ids` (up to 50 UUIDs), optional `channel_id` (UUID), optional `valid_to` (RFC 3339), and optional `[payload]` table encoding strings, booleans, signed 64-bit integers, floats, arrays, and inline tables (rejecting `null` and integers outside `i64`).
+- **Person-written notes** (`written_by = "person"`, `source_type = "user_stated"`): `+++` front matter with `kind`, `id`, `recorded_at`, and optional `pinned`, closing `+++`, and UTF-8 content.
+- **Minimal import notes** (`POST /v1/import`): `+++` front matter containing only `kind = "<kind>"` for any of the 7 valid kinds, assigned a deterministic RFC 9562 UUIDv5 ID from `botmemd:import/{agent}/{path}`.
 
-Arbitrary extra TOML keys, TOML comments, and non-fact kinds are not parsed as facts. Damaged files are omitted from reads and cause mutations on that mind to fail closed (`500 internal`).
+Arbitrary extra TOML keys, TOML comments, invalid kinds, mismatched IDs, invalid RFC 3339 timestamps, and invalid payloads are rejected. Damaged files are omitted from reads and cause mutations on that mind to fail closed (`500 internal`).
+
+## Rebuildable local index cache
+
+`store/index_cache.blood` maintains one disposable, owner-only cache file per agent at `<XDG_CACHE_HOME>/botd-mem/index/<agent>.idx` (mode `0600`, written atomically with fsync). Each cache stores format magic/version (`MEMDIDX1`, version `2`), a SHA-256 integrity `digest`, a directory fingerprint (`name`, `mtime_sec`, `mtime_nsec`, `ctime_sec`, `ctime_nsec`, `size`, `ino` for every non-hidden `*.md` file), sorted `records`, and precomputed tokenization/BM25 postings (`lengths`, `total`, `postings`) using the shared `store.lexemes` tokenizer.
+
+On reads (`list`, `prime`), `Store.load_index` validates the cache directory, `O_NOFOLLOW`, owner UID, `nlink == 1`, mode `0o100600`, magic/version, SHA-256 digest, and fingerprint. Any missing, stale, corrupt, symlinked, or wrong-mode cache fails safe and rebuilds transparently from `minds/<agent>/*.md`. Offline operators can rebuild and verify caches explicitly via `memd reindex [--agent <name>]` (which safely creates missing `0700` cache directories if absent, refusing symlinks).
 
 ## Request durability and security sequence
 

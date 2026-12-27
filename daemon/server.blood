@@ -1,6 +1,6 @@
 namespace memd
 
-struct Home { policy: str, state: str }
+struct Home { policy: str, state: str, cache: str }
 
 @derive(Copy)
 struct Denied {}
@@ -91,7 +91,7 @@ fn dispatch(home: Home, db: store.Store, r: Request) -> Reply
   if !allowed { return denied() }
   if call.is_empty() { return error(404, "not_found", "No such route.") }
   try {
-    route(db, r, call, home.state)?
+    route(db, r, call, home.state, home.cache)?
   } catch {
     std.json.Bad { .. } => bad("The body is not JSON."),
     std.Malformed { .. } => bad("Invalid data."),
@@ -187,6 +187,11 @@ fn run_serve() needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.
   ensure_private_dirs(root, state_folder)?
   store.directory(state_base)?
   store.directory(state_folder)?
+  let cache_base = path_parent(p.index)?
+  let _: Option<()> = try {
+    ensure_private_dirs(root, cache_base)?
+    store.directory(cache_base)?
+  }
   if store.present(socket)? {
     if (std.sys.stat_mode(std.os.lstat(socket)?) & 0o170000) != 0o140000 { fail store.Invalid {} }
     try {
@@ -198,7 +203,7 @@ fn run_serve() needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.
       _ => ?,
     }
   }
-  let home = Home { policy: access, state: state_base }
+  let home = Home { policy: access, state: state_base, cache: cache_base }
   let listener = std.os.unix_listen_with_mode(socket, 16, 0o600)?
   defer std.os.close_quiet(move listener)
   std.sys.Stdio.eprintln("serving on $socket")
@@ -231,18 +236,54 @@ fn run_restore(src: str) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio }
   }
 }
 
-/// Print XDG paths, serve the memory daemon, back up/restore offline, or run the open MCP bridge.
+fn run_reindex(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+  let only_agent: Option<str> = .None
+  if args.len() == 3 && args[1] == "--agent" {
+    if !store.valid_agent(args[2]) {
+      std.sys.Stdio.eprintln("memd: invalid agent name")
+      return 2
+    }
+    only_agent = .Some(args[2].clone())
+  } else if args.len() != 1 {
+    std.sys.Stdio.eprintln("Usage: memd reindex [--agent <name>]")
+    return 2
+  }
+  try {
+    let p = resolve_paths()?
+    let cache_dir = path_parent(p.index)?
+    let db = store.open(p.minds)?
+    defer db.close()
+    store.prepare_cache_dirs(cache_dir)?
+    let agents: Vec<str> = match only_agent {
+      .Some(a) => [a],
+      .None => db.list_agents()?,
+    }
+    let total: u64 = 0
+    for agent in agents {
+      let count = db.reindex(agent, cache_dir)?
+      total = total + count
+      std.sys.Stdio.write_out(std.bytes.of_str("reindexed $agent: $count records\n"))?
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str("done: ${agents.len()} minds, $total records\n"))?
+    0
+  } catch {
+    _ => { std.sys.Stdio.eprintln("memd: reindex failed"); 1 },
+  }
+}
+
+/// Print XDG paths, serve the memory daemon, back up/restore/reindex offline, or run the open MCP bridge.
 pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
   let args = std.os.args()
   if args.len() == 1 && args[0] == "paths" { return show_paths() }
   if args.len() == 2 && args[0] == "backup" { return run_backup(args[1]) }
   if args.len() == 2 && args[0] == "restore" { return run_restore(args[1]) }
+  if args.len() >= 1 && args[0] == "reindex" { return run_reindex(args) }
   if args.len() >= 1 && args[0] == "mcp" { return run_mcp(args) }
   if args.len() == 1 && args[0] == "serve" {
     return try { run_serve()?; 0 } catch {
       _ => { std.sys.Stdio.eprintln("memd: check serve arguments, private test home, socket and access policy."); 1 },
     }
   }
-  std.sys.Stdio.eprintln("Usage: memd <paths|serve|backup <dest>|restore <src>|mcp [--socket <path>] [--agent <name>]>")
+  std.sys.Stdio.eprintln("Usage: memd <paths|serve|backup <dest>|restore <src>|reindex [--agent <name>]|mcp [--socket <path>] [--agent <name>]>")
   2
 }

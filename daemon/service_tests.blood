@@ -109,3 +109,61 @@ test "MCP HTTP reply parser fails closed on framing, truncation, and content-typ
     assert parsed.is_none()
   }
 }
+
+test "open MCP exposes typed kinds and metadata fields in schemas and planning" {
+  let tools = mcp_route_line("{\"jsonrpc\":\"2.0\",\"id\":\"t2\",\"method\":\"tools/list\"}")
+  assert tools is .Respond { json } &&
+    json.contains("narrative") &&
+    json.contains("belief") &&
+    json.contains("valid_to") &&
+    json.contains("channel_id") &&
+    json.contains("subject_ids") &&
+    json.contains("payload")
+  let rem = mcp_route_line("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_remember\",\"arguments\":{\"kind\":\"intent\",\"content\":\"ship v1\",\"valid_to\":\"2027-01-01T00:00:00Z\",\"payload\":{\"priority\":1}}}}")
+  assert rem is .CallTool { id_raw, method, path, body, anonymous } &&
+    id_raw == "10" && method == "POST" && path == "/v1/memories" && !anonymous &&
+    body.contains("\"kind\":\"intent\"") &&
+    body.contains("\"valid_to\":\"2027-01-01T00:00:00Z\"") &&
+    body.contains("\"payload\":{\"priority\":1}")
+  let edit = mcp_route_line("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_edit\",\"arguments\":{\"id\":\"01938a6e-7c2b-7f3d-9e41-2a5b6c7d8e9f\",\"valid_to\":null,\"kind\":\"belief\"}}}")
+  assert edit is .CallTool { id_raw, method, path, body, anonymous } &&
+    id_raw == "11" && method == "PATCH" && path == "/v1/memories/01938a6e-7c2b-7f3d-9e41-2a5b6c7d8e9f" && !anonymous &&
+    body.contains("\"valid_to\":null") && body.contains("\"kind\":\"belief\"")
+  let recall = mcp_route_line("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_recall\",\"arguments\":{\"kind\":\"skill\",\"q\":\"rust\"}}}")
+  assert recall is .CallTool { id_raw, method, path, body, anonymous } &&
+    id_raw == "12" && method == "GET" && path.contains("kind=skill") && path.contains("q=rust") && !anonymous
+}
+
+test "open MCP strictly rejects unknown arguments, null payloads, and wrong field types with -32602" {
+  let mid = "01938a6e-7c2b-7f3d-9e41-2a5b6c7d8e9f"
+  let invalid_calls: Vec<str> = [
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_edit\",\"arguments\":{\"id\":\"$mid\",\"content\":42}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_edit\",\"arguments\":{\"id\":\"$mid\",\"kind\":\"belief\",\"valid_too\":\"2028-01-01T00:00:00Z\"}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_remember\",\"arguments\":{\"content\":\"peach\",\"payload\":null}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_remember\",\"arguments\":{\"content\":\"peach\",\"payload\":[]}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_edit\",\"arguments\":{\"id\":\"$mid\",\"payload\":null}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_recall\",\"arguments\":{\"kind\":\"\"}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_recall\",\"arguments\":{\"kind\":null}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_remember\",\"arguments\":{\"content\":\"peach\",\"subject_ids\":[123]}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_capabilities\",\"arguments\":{\"extra\":1}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_prime\",\"arguments\":{\"text\":\"hi\",\"standing_budget\":null}}}",
+  ]
+  for raw in invalid_calls {
+    let act = mcp_route_line(raw)
+    assert act is .Respond { json } && json.contains("-32602")
+  }
+}
+
+test "priming XML escapes attribute values for defense-in-depth" {
+  let rec = store.Fact {
+    id: "01938a6e-7c2b-7f3d-9e41-2a5b6c7d8e9f",
+    mind: "scout",
+    content: "a & b < c",
+    recorded_at: "2026-12-24T00:00:00Z",
+    updated_at: "2026-12-24T00:00:00Z",
+    source_type: "R&D\"<'",
+  }
+  let filled = fit([rec.clone()], [rec], "cued", "matches_event", 1500, 0)
+  assert filled.layer.text.contains("source=\"R&amp;D&quot;&lt;&apos;\"")
+  assert filled.layer.text.contains("a &amp; b &lt; c")
+}

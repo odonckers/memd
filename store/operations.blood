@@ -11,16 +11,105 @@ fn valid_content(text: str) -> bool {
   count >= 1 && count <= 20000
 }
 
-/// Create a UUIDv7 fact and return its canonical ID.
-pub fn Store.remember(db: Store, agent: str, content: str) -> str
+pub fn valid_source_type(text: str) -> bool {
+  if text.is_empty() || text.len() > 64 { return false }
+  for i in 0..text.len() {
+    let b = text.byte(i)
+    if b < 32 || b >= 127 || b == 34 || b == 38 || b == 39 || b == 60 || b == 62 || b == 92 { return false }
+  }
+  true
+}
+
+pub struct NewRecord {
+  content: str,
+  kind: str = "fact",
+  channel_id: Option<str> = .None,
+  subject_ids: Vec<str> = [],
+  valid_to: Option<str> = .None,
+  source_type: str = "inferred",
+  payload: Map<str, std.json.Value> = Map.new(),
+}
+
+pub struct RecordPatch {
+  content: Option<str> = .None,
+  kind: Option<str> = .None,
+  channel_id: std.FieldPatch<str> = .Unchanged,
+  subject_ids: Option<Vec<str>> = .None,
+  valid_to: std.FieldPatch<str> = .Unchanged,
+  source_type: Option<str> = .None,
+  payload: Option<Map<str, std.json.Value>> = .None,
+}
+
+fn normalize_uuid_opt(val: Option<str>) -> Option<str> fails { Invalid } {
+  match val {
+    .None => .None,
+    .Some(raw) => {
+      let parsed: Option<std.Uuid> = try std.Uuid.parse(raw)
+      let .Some(uuid) = parsed else { fail Invalid {} }
+      .Some(uuid.text())
+    },
+  }
+}
+
+fn normalize_subjects(subs: Vec<str>) -> Vec<str> fails { Invalid } {
+  if subs.len() > 50 { fail Invalid {} }
+  let out = Vec.new<str>()
+  for raw in subs {
+    let parsed: Option<std.Uuid> = try std.Uuid.parse(raw)
+    let .Some(uuid) = parsed else { fail Invalid {} }
+    out.push(uuid.text())
+  }
+  out
+}
+
+fn normalize_valid_to(val: Option<str>) -> Option<str> fails { Invalid } {
+  match val {
+    .None => .None,
+    .Some(raw) => {
+      let parsed: Option<std.time.Timestamp> = try std.time.parse_rfc3339(raw)
+      let .Some(ts) = parsed else { fail Invalid {} }
+      .Some(timestamp(ts.ns))
+    },
+  }
+}
+
+fn save_verified(dir: str, id: str, agent: str, updated: str, rendered: str)
+    needs { std.os.Libc } fails { Invalid, std.os.Errno } {
+  let checked: Option<StoredFact> = try parse_fact(rendered, id, agent, updated)
+  if checked.is_none() { fail Invalid {} }
+  save(dir, id, rendered)?
+}
+
+/// Create a UUIDv7 record of any supported kind and return its canonical ID.
+pub fn Store.remember_record(db: Store, agent: str, move rec: NewRecord) -> str
     needs { std.os.Libc, std.sys.Clock, std.sys.Random } fails { Invalid, std.os.Errno } {
-  if !valid_content(content) { fail Invalid {} }
+  if !valid_content(rec.content) { fail Invalid {} }
+  if !valid_kind(rec.kind) { fail Invalid {} }
+  if !valid_source_type(rec.source_type) { fail Invalid {} }
+  if !valid_payload_map(rec.payload) { fail Invalid {} }
+  let channel_id = normalize_uuid_opt(rec.channel_id)?
+  let subject_ids = normalize_subjects(rec.subject_ids)?
+  let valid_to = normalize_valid_to(rec.valid_to)?
   let dir = db.mind(agent)?
   let _ = mutation_entries(dir)?
   let id = std.Uuid.v7()?.text()
   if present("$dir/$id.md")? { fail Invalid {} }
-  save(dir, id, markdown(id, timestamp(std.time.wall_ns()), content, false))?
+  let stamp = timestamp(std.time.wall_ns())
+  let fact = Fact {
+    id: id.clone(), mind: agent.clone(), content: rec.content,
+    recorded_at: stamp.clone(), updated_at: stamp.clone(),
+    kind: rec.kind, pinned: false, channel_id, subject_ids, valid_to,
+    source_type: rec.source_type, written_by: "agent", payload: rec.payload,
+  }
+  let rendered = render_fact(fact, stamp, fact.content, false, true)?
+  save_verified(dir, id, agent, stamp, rendered)?
   id
+}
+
+/// Create a UUIDv7 fact and return its canonical ID.
+pub fn Store.remember(db: Store, agent: str, content: str) -> str
+    needs { std.os.Libc, std.sys.Clock, std.sys.Random } fails { Invalid, std.os.Errno } {
+  db.remember_record(agent, NewRecord { content: content.clone() })?
 }
 
 fn validate(id: str) fails { Invalid } {
@@ -39,7 +128,7 @@ pub fn Store.read(db: Store, agent: str, id: str) -> Fact
   row.fact
 }
 
-enum Change { Edit { content: str }, Pin { value: bool }, Forget }
+enum Change { Patch { patch: RecordPatch }, Pin { value: bool }, Forget }
 
 fn Store.change(db: Store, agent: str, id: str, change: Change) -> Fact
     needs { std.os.Libc, std.sys.Fs } fails { Invalid, Missing, Conflict, std.os.Errno, std.sys.IoError } {
@@ -61,21 +150,63 @@ fn Store.change(db: Store, agent: str, id: str, change: Change) -> Fact
     },
     .Pin { value } => {
       if value == row.fact.pinned { return row.fact }
-      save(dir, id, row.render(row.fact.content, value))?
+      let rendered = row.render(row.fact.content, value)
+      save_verified(dir, id, agent, row.fact.updated_at, rendered)?
     },
-    .Edit { content } => {
-      if !valid_content(content) { fail Invalid {} }
-      save(dir, id, row.render(content, row.fact.pinned))?
+    .Patch { patch } => {
+      let updated = row.fact.clone()
+      if patch.content is .Some(c) {
+        if !valid_content(c) { fail Invalid {} }
+        updated.content = c.clone()
+      }
+      if patch.kind is .Some(k) {
+        if !valid_kind(k) { fail Invalid {} }
+        updated.kind = k.clone()
+      }
+      match patch.channel_id {
+        .Unchanged => {},
+        .Clear => { updated.channel_id = .None },
+        .Set { value } => { updated.channel_id = normalize_uuid_opt(.Some(value.clone()))? },
+      }
+      if patch.subject_ids is .Some(subs) {
+        updated.subject_ids = normalize_subjects(subs)?
+      }
+      let next_valid_to_stamp = row.valid_to_stamp.clone()
+      match patch.valid_to {
+        .Unchanged => {},
+        .Clear => { updated.valid_to = .None; next_valid_to_stamp = .None },
+        .Set { value } => {
+          let norm = normalize_valid_to(.Some(value.clone()))?
+          updated.valid_to = norm.clone()
+          next_valid_to_stamp = norm
+        },
+      }
+      if patch.source_type is .Some(st) {
+        if !valid_source_type(st) { fail Invalid {} }
+        updated.source_type = st.clone()
+      }
+      if patch.payload is .Some(pl) {
+        if !valid_payload_map(pl) { fail Invalid {} }
+        updated.payload = pl.clone()
+      }
+      let rendered = render_fact_with_stamps(updated, row.stamp, next_valid_to_stamp, updated.content, updated.pinned, row.explicit_pin)?
+      save_verified(dir, id, agent, row.fact.updated_at, rendered)?
     },
   }
   let .Some(saved) = load(dir, agent, id)? else { fail Invalid {} }
   saved.fact
 }
 
+/// Apply a partial update to content and/or v1 metadata fields.
+pub fn Store.patch(db: Store, agent: str, id: str, move patch: RecordPatch) -> Fact
+    needs { std.os.Libc, std.sys.Fs } fails { Invalid, Missing, Conflict, std.os.Errno, std.sys.IoError } {
+  db.change(agent, id, .Patch { patch })?
+}
+
 /// Replace content while preserving identity, attribution, recorded time and pin.
 pub fn Store.edit(db: Store, agent: str, id: str, content: str) -> Fact
     needs { std.os.Libc, std.sys.Fs } fails { Invalid, Missing, Conflict, std.os.Errno, std.sys.IoError } {
-  db.change(agent, id, .Edit { content: content.clone() })?
+  db.patch(agent, id, RecordPatch { content: .Some(content.clone()) })?
 }
 
 /// Set the pin without rewriting an unchanged file.
@@ -123,20 +254,23 @@ pub fn import_id(agent: str, path: str) -> str fails { std.Malformed } {
   "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"
 }
 
-struct Incoming { id: str, text: str, note: Option<str> = .None }
+struct Incoming { id: str, text: str, note_kind: Option<str> = .None, note: Option<str> = .None }
 
 fn parse_incoming(doc: ExportDoc, agent: str, now: str) -> Incoming fails { Invalid, std.Malformed } {
-  let prefix = "+++\nkind = \"fact\"\n+++\n"
-  if doc.content.starts_with(prefix) {
-    let id = import_id(agent, doc.path)?
-    let end = doc.content.len()
-    if end > prefix.len() && doc.content.ends_with("\n") { end = end - 1 }
-    let content = doc.content[prefix.len()..end].clone()
-    let text = note_markdown(id, now, content, false, false)
-    return Incoming { id, text, note: .Some(content) }
+  let kinds: Vec<str> = ["fact", "episode", "intent", "skill", "trait", "narrative", "belief"]
+  for k in kinds {
+    let prefix = "+++\nkind = \"$k\"\n+++\n"
+    if doc.content.starts_with(prefix) {
+      let id = import_id(agent, doc.path)?
+      let end = doc.content.len()
+      if end > prefix.len() && doc.content.ends_with("\n") { end = end - 1 }
+      let content = doc.content[prefix.len()..end].clone()
+      let text = note_markdown_kind(k, id, now, content, false, false)
+      return Incoming { id: id.clone(), text: text.clone(), note_kind: .Some(k.clone()), note: .Some(content.clone()) }
+    }
   }
   let row = declared_fact(doc.content, agent)?
-  Incoming { id: row.fact.id, text: doc.content.clone() }
+  Incoming { id: row.fact.id.clone(), text: row.render(row.fact.content, row.fact.pinned) }
 }
 
 /// Export all readable active records in filename order.
@@ -198,7 +332,8 @@ pub fn Store.import_mind(db: Store, agent: str, docs: Vec<ExportDoc>) -> ImportR
       let .Some(existing) = load(dir, agent, id)? else { fail Invalid {} }
       let .Some(i) = positions.lookup(id) else { continue }
       if accepted[i].note is .Some(content) {
-        accepted[i].text = note_markdown(id, existing.stamp, content, false, false)
+        let kind = accepted[i].note_kind ?? "fact"
+        accepted[i].text = note_markdown_kind(kind, id, existing.stamp, content, false, false)
       }
       if accepted[i].text == existing.render(existing.fact.content, existing.fact.pinned) {
         let _ = unchanged.insert(id.clone())
