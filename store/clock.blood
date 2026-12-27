@@ -1,0 +1,187 @@
+namespace store
+
+const MAX_CLOCK_BYTES: u64 = 4096
+pub const MAX_U64: u64 = 18446744073709551615
+
+@derive(Eq, std.Json)
+pub struct MindClock {
+  active_days: u64,
+  last_calendar_day: str,
+}
+
+pub fn utc_day_from_ns(ns: i64) -> str {
+  timestamp(ns)[0..10].clone()
+}
+
+pub fn valid_calendar_day(day: str) -> bool {
+  if day.len() != 10 { return false }
+  if day.byte(4) != 45 || day.byte(7) != 45 { return false }
+  for i in 0..10 {
+    if i == 4 || i == 7 { continue }
+    if !std.text.is_ascii_digit(day.byte(i)) { return false }
+  }
+  let year = (day.byte(0) - 48).to_u64() * 1000 +
+             (day.byte(1) - 48).to_u64() * 100 +
+             (day.byte(2) - 48).to_u64() * 10 +
+             (day.byte(3) - 48).to_u64()
+  let month = (day.byte(5) - 48).to_u64() * 10 + (day.byte(6) - 48).to_u64()
+  let d = (day.byte(8) - 48).to_u64() * 10 + (day.byte(9) - 48).to_u64()
+  if year < 1 || month < 1 || month > 12 || d < 1 { return false }
+  let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+  let max_day: u64 = match month {
+    2 => if leap { 29 } else { 28 },
+    4 | 6 | 9 | 11 => 30,
+    _ => 31,
+  }
+  d <= max_day
+}
+
+fn check_clock_dir(path: str) needs { std.os.Libc } fails { std.os.Errno, Invalid } {
+  let st = std.os.lstat(path)?
+  let .Some(uid) = std.os.current_euid() else { fail Invalid {} }
+  if std.sys.stat_uid(st) != uid || std.sys.stat_mode(st) != 0o40700 {
+    fail Invalid {}
+  }
+}
+
+fn exact_clock_fields(raw: [u8]) -> bool {
+  let ok: Option<bool> = try {
+    let root = std.json.Cursor.new(raw)
+    if root.kind()? != .Object { return false }
+    let iter = root
+    let seen = Set.new<str>()
+    loop {
+      let .Some(f) = iter.next_field()? else { break }
+      let k = f.key_str()?
+      if (k != "active_days" && k != "last_calendar_day") || !seen.insert(move k) {
+        return false
+      }
+    }
+    seen.len() == 2
+  }
+  ok ?? false
+}
+
+fn read_clock_file(path: str) -> MindClock needs { std.os.Libc } fails { std.os.Errno, Invalid } {
+  let lst = std.os.lstat(path)?
+  let .Some(uid) = std.os.current_euid() else { fail Invalid {} }
+  if std.sys.stat_uid(lst) != uid || std.sys.stat_nlink(lst) != 1 ||
+      std.sys.stat_mode(lst) != 0o100600 {
+    fail Invalid {}
+  }
+  let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+  let fd = std.os.open(path, flags, 0)?
+  defer std.os.close_quiet(move fd)
+  let st = fd.fstat()?
+  if std.sys.stat_uid(st) != uid || std.sys.stat_nlink(st) != 1 ||
+      std.sys.stat_mode(st) != 0o100600 ||
+      std.sys.stat_dev(st) != std.sys.stat_dev(lst) ||
+      std.sys.stat_ino(st) != std.sys.stat_ino(lst) ||
+      std.sys.stat_size(st) > MAX_CLOCK_BYTES.to_i64() {
+    fail Invalid {}
+  }
+  let bytes = std.bytes.Bytes.new()
+  let chunk = [0u8; 1024]
+  loop {
+    let n = fd.read(mut chunk)?
+    if n == 0 { break }
+    if bytes.len() + n > MAX_CLOCK_BYTES { fail Invalid {} }
+    bytes.push_bytes(chunk[0..n])
+  }
+  if !exact_clock_fields(bytes.view_of()) { fail Invalid {} }
+  let text_opt: Option<str> = try bytes.to_str()
+  let .Some(text) = text_opt else { fail Invalid {} }
+  let parsed: Option<MindClock> = try std.json.decode<MindClock>(text)
+  let .Some(clock) = parsed else { fail Invalid {} }
+  if !valid_calendar_day(clock.last_calendar_day) { fail Invalid {} }
+  clock
+}
+
+fn write_clock_file(clocks_dir: str, path: str, clock: MindClock)
+    needs { std.os.Libc } fails { std.os.Errno, Invalid } {
+  if present(path)? {
+    let lst = std.os.lstat(path)?
+    let .Some(uid) = std.os.current_euid() else { fail Invalid {} }
+    if std.sys.stat_uid(lst) != uid || std.sys.stat_nlink(lst) != 1 ||
+        std.sys.stat_mode(lst) != 0o100600 {
+      fail Invalid {}
+    }
+  }
+  let encoded = std.json.encode(clock)
+  if encoded.len() > MAX_CLOCK_BYTES { fail Invalid {} }
+  std.os.replace_file_bytes_with_mode(std.bytes.of_str(path), std.bytes.of_str(encoded), .Synced, 0o600)?
+  std.os.sync_dir(clocks_dir)?
+}
+
+/// Read the active-day clock for one mind without modifying disk (returns 0 if uninitialized).
+pub fn read_active_day(state: str, agent: str) -> u64
+    needs { std.os.Libc } fails { std.os.Errno, Invalid } {
+  if !valid_agent(agent) { fail Invalid {} }
+  check_path(state)?
+  if !present(state)? { return 0 }
+  check_clock_dir(state)?
+  let folder = "$state/botd-mem"
+  if !present(folder)? { return 0 }
+  check_clock_dir(folder)?
+  let clocks_dir = "$folder/clocks"
+  if !present(clocks_dir)? { return 0 }
+  check_clock_dir(clocks_dir)?
+  let path = "$clocks_dir/$agent.json"
+  if !present(path)? { return 0 }
+  read_clock_file(path)?.active_days
+}
+
+/// Record work on `today_utc`: initializes to day 0 on first creation, and increments by 1
+/// only when `today_utc != last_calendar_day` so idle holiday days never decay memories.
+pub fn touch_active_day(state: str, agent: str, today_utc: str) -> u64
+    needs { std.os.Libc } fails { std.os.Errno, Invalid } {
+  if !valid_agent(agent) || !valid_calendar_day(today_utc) { fail Invalid {} }
+  check_path(state)?
+  directory(state)?
+  let folder = "$state/botd-mem"
+  directory(folder)?
+  let clocks_dir = "$folder/clocks"
+  directory(clocks_dir)?
+  let path = "$clocks_dir/$agent.json"
+  if !present(path)? {
+    write_clock_file(clocks_dir, path, MindClock {
+      active_days: 0,
+      last_calendar_day: today_utc.clone(),
+    })?
+    return 0
+  }
+  let cur = read_clock_file(path)?
+  if cur.last_calendar_day == today_utc {
+    return cur.active_days
+  }
+  if cur.active_days == MAX_U64 { fail Invalid {} }
+  let next = cur.active_days + 1
+  write_clock_file(clocks_dir, path, MindClock {
+    active_days: next,
+    last_calendar_day: today_utc.clone(),
+  })?
+  next
+}
+
+/// Deterministically advance a mind's active-day clock by `1..=36500` active days.
+pub fn advance_active_day(state: str, agent: str, days: u64, today_utc: str) -> u64
+    needs { std.os.Libc } fails { std.os.Errno, Invalid } {
+  if !valid_agent(agent) || !valid_calendar_day(today_utc) || days < 1 || days > 36500 {
+    fail Invalid {}
+  }
+  check_path(state)?
+  directory(state)?
+  let folder = "$state/botd-mem"
+  directory(folder)?
+  let clocks_dir = "$folder/clocks"
+  directory(clocks_dir)?
+  let path = "$clocks_dir/$agent.json"
+  let base: u64 = if present(path)? { read_clock_file(path)?.active_days } else { 0 }
+  if base > MAX_U64 - days { fail Invalid {} }
+  let next = base + days
+  write_clock_file(clocks_dir, path, MindClock {
+    active_days: next,
+    last_calendar_day: today_utc.clone(),
+  })?
+  next
+}

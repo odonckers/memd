@@ -138,7 +138,7 @@ test "index cache fingerprint, codec round-trip, and corruption rejection" {
   assert decode_cache(encoded, "other").is_none()
   assert decode_cache("{corrupt", "scout").is_none()
   assert decode_cache(encoded.replace("MEMDIDX1", "BADMAGIC"), "scout").is_none()
-  assert decode_cache(encoded.replace("\"version\":2", "\"version\":1"), "scout").is_none()
+  assert decode_cache(encoded.replace("\"version\":3", "\"version\":2"), "scout").is_none()
   assert decode_cache(encoded.replace("orchard apples harvest", "orchard apples harvesT"), "scout").is_none()
   assert decode_cache(encoded.replace("\"frequency\":1", "\"frequency\":2"), "scout").is_none()
 }
@@ -220,4 +220,159 @@ test "UTF-8 payloads, nesting depth, duplicate keys, source_type, and TOML numbe
     let bad_num_res: Option<StoredFact> = try parse_fact(doc, id, "scout", stamp)
     assert bad_num_res.is_none()
   }
+}
+
+test "Phase 3A weights, cues, supersession fields, wire encoding, and cache v3 digest round-trip cleanly" {
+  let id = "01938a6e-7c2b-7f3d-9e41-2a5b6c7d8e9f"
+  let prev_id = "01938a6e-7c2b-7f3d-9e41-000000000010"
+  let next_id = "01938a6e-7c2b-7f3d-9e41-000000000020"
+  let stamp = "2026-12-24T00:00:00Z"
+
+  // 1. Plain default fact keeps exact 13-key v1 wire encoding unless include_weights is requested
+  let plain = Fact {
+    id: id.clone(), mind: "scout", content: "plain v1 fact",
+    recorded_at: stamp.clone(), updated_at: stamp.clone(),
+  }
+  assert !plain.has_phase3_metadata()
+  assert render_fact(plain, stamp, plain.content, false, true)? == markdown(id, stamp, "plain v1 fact", false)
+  let wire_v1 = encode_fact_wire(plain, false)
+  assert !wire_v1.contains("\"salience\"")
+  assert !wire_v1.contains("\"stability\"")
+  assert !wire_v1.contains("\"status\"")
+  assert !wire_v1.contains("\"cues\"")
+  let wire_with_weights = encode_fact_wire(plain, true)
+  assert wire_with_weights.contains("\"status\":\"active\"")
+  assert wire_with_weights.contains("\"salience\":0")
+  assert wire_with_weights.contains("\"stability\":1")
+  assert wire_with_weights.contains("\"cues\":{\"who\":[],\"where\":[],\"task\":[],\"entities\":[],\"topic\":[]}")
+
+  // 2. Full Phase 3A metadata + cues + payload round-trip canonical TOML losslessly
+  let cues_a = Cues {
+    who: ["alice", "oncall"],
+    where_at: ["prod-nas"],
+    task: ["rotate-keys"],
+    entities: ["memd"],
+    topic: ["security"],
+  }
+  let cues_b = Cues {
+    who: ["ALICE", "bob"],
+    where_at: ["dr-nas"],
+  }
+  let merged = merge_cues(cues_a, cues_b)
+  assert merged.who.len() == 3 && merged.who[2] == "bob"
+  assert merged.where_at.len() == 2 && merged.where_at[0] == "prod-nas" && merged.where_at[1] == "dr-nas"
+
+  let pl = Map.new<str, std.json.Value>()
+  pl.insert("ticket", .Number { value: std.json.Number { text: "28" } })
+  let weighted = Fact {
+    id: id.clone(), mind: "scout", content: "Was: weekly\nNow: daily\nBecause: incident #28",
+    recorded_at: stamp.clone(), updated_at: stamp.clone(),
+    kind: "fact", pinned: false, source_type: "user_stated", written_by: "agent",
+    payload: pl, status: "superseded", salience: 0.9, stability: 7.943282347242816,
+    last_reviewed_day: 12, use_count: 4, cues: merged,
+    supersedes: .Some(prev_id.clone()), superseded_by: .Some(next_id.clone()),
+    change_reason: .Some("incident #28 tightened rotation"), change_note: true,
+  }
+  assert weighted.has_phase3_metadata()
+  let rendered = render_fact(weighted, stamp, weighted.content, false, true)?
+  assert rendered.contains("[cues]\n")
+  assert rendered.contains("where = [\"prod-nas\", \"dr-nas\"]\n")
+  assert rendered.contains("[payload]\n")
+  let parsed = parse_fact(rendered, id, "scout", stamp)?
+  assert parsed.fact.status == "superseded"
+  assert parsed.fact.salience == 0.9
+  assert parsed.fact.stability > 7.94328234724 && parsed.fact.stability < 7.94328234725
+  assert parsed.fact.last_reviewed_day == 12
+  assert parsed.fact.use_count == 4
+  assert parsed.fact.cues.where_at == ["prod-nas", "dr-nas"]
+  assert parsed.fact.cues.who == ["alice", "oncall", "bob"]
+  assert parsed.fact.supersedes == .Some(prev_id)
+  assert parsed.fact.superseded_by == .Some(next_id.clone())
+  assert parsed.fact.change_reason == .Some("incident #28 tightened rotation")
+  assert parsed.fact.change_note
+  assert parsed.render(parsed.fact.content, false) == rendered
+  let weighted_wire = encode_fact_wire(parsed.fact, false)
+  assert weighted_wire.contains("\"where\":[\"prod-nas\",\"dr-nas\"]")
+  assert !weighted_wire.contains("\"where_at\"")
+
+  // 3. Invalid Phase 3A TOML fields are strictly rejected
+  let bad_docs: Vec<str> = [
+    "+++\nid = \"$id\"\nkind = \"fact\"\nrecorded_at = $stamp\nwritten_by = \"agent\"\nsource_type = \"inferred\"\npinned = false\nsubject_ids = []\nstatus = \"bogus\"\n+++\nx\n",
+    "+++\nid = \"$id\"\nkind = \"fact\"\nrecorded_at = $stamp\nwritten_by = \"agent\"\nsource_type = \"inferred\"\npinned = false\nsubject_ids = []\nstatus = \"superseded\"\n+++\nx\n",
+    "+++\nid = \"$id\"\nkind = \"fact\"\nrecorded_at = $stamp\nwritten_by = \"agent\"\nsource_type = \"inferred\"\npinned = false\nsubject_ids = []\nsuperseded_by = \"$next_id\"\n+++\nx\n",
+    "+++\nid = \"$id\"\nkind = \"fact\"\nrecorded_at = $stamp\nwritten_by = \"agent\"\nsource_type = \"inferred\"\npinned = false\nsubject_ids = []\nsalience = 1.2\n+++\nx\n",
+    "+++\nid = \"$id\"\nkind = \"fact\"\nrecorded_at = $stamp\nwritten_by = \"agent\"\nsource_type = \"inferred\"\npinned = false\nsubject_ids = []\nsalience = -0.1\n+++\nx\n",
+    "+++\nid = \"$id\"\nkind = \"fact\"\nrecorded_at = $stamp\nwritten_by = \"agent\"\nsource_type = \"inferred\"\npinned = false\nsubject_ids = []\nstability = 0.0\n+++\nx\n",
+    "+++\nid = \"$id\"\nkind = \"fact\"\nrecorded_at = $stamp\nwritten_by = \"agent\"\nsource_type = \"inferred\"\npinned = false\nsubject_ids = []\nstability = 3650.01\n+++\nx\n",
+    "+++\nid = \"$id\"\nkind = \"fact\"\nrecorded_at = $stamp\nwritten_by = \"agent\"\nsource_type = \"inferred\"\npinned = false\nsubject_ids = []\nstability = 4000.0\n+++\nx\n",
+    "+++\nid = \"$id\"\nkind = \"fact\"\nrecorded_at = $stamp\nwritten_by = \"agent\"\nsource_type = \"inferred\"\npinned = false\nsubject_ids = []\nuse_count = 01\n+++\nx\n",
+    "+++\nid = \"$id\"\nkind = \"fact\"\nrecorded_at = $stamp\nwritten_by = \"agent\"\nsource_type = \"inferred\"\npinned = false\nsubject_ids = []\n[cues]\nunknown = [\"a\"]\n+++\nx\n",
+    "+++\nid = \"$id\"\nkind = \"fact\"\nrecorded_at = $stamp\nwritten_by = \"agent\"\nsource_type = \"inferred\"\npinned = false\nsubject_ids = []\n[cues]\nwho = [\"\"]\n+++\nx\n",
+  ]
+  for bad in bad_docs {
+    let res: Option<StoredFact> = try parse_fact(bad, id, "scout", stamp)
+    assert res.is_none()
+  }
+
+  // Plain v1 fact created on active_day > 0 persists last_reviewed_day on disk while keeping 13-key v1 wire format
+  let day1_plain = Fact {
+    id: id.clone(), mind: "scout", content: "day 1 plain fact",
+    recorded_at: stamp.clone(), updated_at: stamp.clone(),
+    last_reviewed_day: 1,
+  }
+  assert day1_plain.has_phase3_metadata()
+  assert !day1_plain.has_wire_phase3_metadata()
+  let day1_md = render_fact(day1_plain, stamp, day1_plain.content, false, true)?
+  assert day1_md.contains("last_reviewed_day = 1\n")
+  let day1_wire = encode_fact_wire(day1_plain, false)
+  assert !day1_wire.contains("\"last_reviewed_day\"")
+  assert !day1_wire.contains("\"status\"")
+  assert encode_fact_wire(day1_plain, true).contains("\"last_reviewed_day\":1")
+
+  // Max stability 3650.0 round-trips cleanly while > 3650.0 is rejected
+  let cap_fact = Fact {
+    id: id.clone(), mind: "scout", content: "max stability",
+    recorded_at: stamp.clone(), updated_at: stamp.clone(),
+    stability: 3650.0,
+  }
+  let cap_md = render_fact(cap_fact, stamp, cap_fact.content, false, true)?
+  assert parse_fact(cap_md, id, "scout", stamp)?.fact.stability == 3650.0
+  let over_cap = Fact {
+    id: id.clone(), mind: "scout", content: "over cap",
+    recorded_at: stamp.clone(), updated_at: stamp.clone(),
+    stability: 4000.0,
+  }
+  assert (try render_fact(over_cap, stamp, over_cap.content, false, true)).is_err()
+
+  // 4. Cache v3 indexes cue postings and detects weight/cue tampering via SHA-256 digest
+  let fp: Vec<FileStamp> = [FileStamp { name: "$id.md", mtime_sec: 1, mtime_nsec: 2, ctime_sec: 1, ctime_nsec: 2, size: 100, ino: 9 }]
+  let cache = build_cached_index("scout", fp, [parsed.fact])
+  assert cache.version == 3
+  assert cache.cue_postings.lookup("where:prod-nas").is_some()
+  assert cache.cue_postings.lookup("any:prod-nas").is_some()
+  assert cache.cue_postings.lookup("who:alice").is_some()
+  assert cache.cue_postings.lookup("tok:rotate").is_some()
+  let enc = encode_cache(cache)
+  assert decode_cache(enc, "scout").is_some()
+  assert decode_cache(enc.replace("\"use_count\":4", "\"use_count\":5"), "scout").is_none()
+  assert decode_cache(enc.replace("prod-nas", "stag-nas"), "scout").is_none()
+
+  // 5. Calendar day helpers validate Gregorian UTC YYYY-MM-DD strictly (including leap years)
+  assert valid_calendar_day("2026-12-26")
+  assert valid_calendar_day("2020-02-29")
+  assert valid_calendar_day("2000-02-29")
+  assert valid_calendar_day("2026-02-28")
+  assert !valid_calendar_day("2026-02-29")
+  assert !valid_calendar_day("2026-02-31")
+  assert !valid_calendar_day("1900-02-29")
+  assert !valid_calendar_day("2026-04-31")
+  assert !valid_calendar_day("2026-06-31")
+  assert !valid_calendar_day("2026-09-31")
+  assert !valid_calendar_day("2026-11-31")
+  assert !valid_calendar_day("0000-01-01")
+  assert !valid_calendar_day("2026-13-01")
+  assert !valid_calendar_day("2026-00-10")
+  assert !valid_calendar_day("2026-12-00")
+  assert !valid_calendar_day("2026/12/26")
+  assert utc_day_from_ns(0) == "1970-01-01"
 }

@@ -1,13 +1,88 @@
 namespace store
 
 pub const MAX_PAYLOAD_DEPTH: u64 = 32
+pub const MAX_CUE_ITEMS: u64 = 64
+pub const MAX_CUE_CHARS: u64 = 256
+pub const MAX_STABILITY: f64 = 3650.0
 
 pub fn valid_kind(kind: str) -> bool {
   kind == "fact" || kind == "episode" || kind == "intent" || kind == "skill" ||
     kind == "trait" || kind == "narrative" || kind == "belief"
 }
 
-/// A stored fact with UTC timestamps and its original attribution.
+pub fn valid_status(status: str) -> bool {
+  status == "active" || status == "superseded" || status == "faded" || status == "demoted"
+}
+
+pub fn valid_change_reason(reason: str) -> bool {
+  let n = characters(reason)
+  n >= 1 && n <= 2000 && !reason.trim().is_empty()
+}
+
+/// Structured recall cues indexed by IDF across active records.
+@derive(Eq, std.Json)
+pub struct Cues {
+  who: Vec<str> = [],
+  @std.Json(rename: "where")
+  where_at: Vec<str> = [],
+  task: Vec<str> = [],
+  entities: Vec<str> = [],
+  topic: Vec<str> = [],
+}
+
+pub fn Cues.is_empty(c: Cues) -> bool {
+  c.who.is_empty() && c.where_at.is_empty() && c.task.is_empty() &&
+    c.entities.is_empty() && c.topic.is_empty()
+}
+
+pub fn valid_cue_list(items: Vec<str>) -> bool {
+  if items.len() > MAX_CUE_ITEMS { return false }
+  for s in items {
+    let n = characters(s)
+    if n < 1 || n > MAX_CUE_CHARS || s.trim().is_empty() { return false }
+  }
+  true
+}
+
+pub fn valid_cues(c: Cues) -> bool {
+  valid_cue_list(c.who) && valid_cue_list(c.where_at) &&
+    valid_cue_list(c.task) && valid_cue_list(c.entities) &&
+    valid_cue_list(c.topic)
+}
+
+pub fn normalize_cue_value(raw: str) -> str {
+  std.text.lower(raw.trim())
+}
+
+fn merge_cue_list(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+  let out = Vec.new<str>()
+  let seen = Set.new<str>()
+  for s in a {
+    let norm = normalize_cue_value(s)
+    if !norm.is_empty() && out.len() < MAX_CUE_ITEMS && seen.insert(move norm) {
+      out.push(s.clone())
+    }
+  }
+  for s in b {
+    let norm = normalize_cue_value(s)
+    if !norm.is_empty() && out.len() < MAX_CUE_ITEMS && seen.insert(move norm) {
+      out.push(s.clone())
+    }
+  }
+  out
+}
+
+pub fn merge_cues(a: Cues, b: Cues) -> Cues {
+  Cues {
+    who: merge_cue_list(a.who, b.who),
+    where_at: merge_cue_list(a.where_at, b.where_at),
+    task: merge_cue_list(a.task, b.task),
+    entities: merge_cue_list(a.entities, b.entities),
+    topic: merge_cue_list(a.topic, b.topic),
+  }
+}
+
+/// A stored fact with UTC timestamps, attribution, and optional Phase 3 human-memory weights.
 @derive(std.Json)
 pub struct Fact {
   id: str, mind: str, content: str, recorded_at: str, updated_at: str,
@@ -15,11 +90,70 @@ pub struct Fact {
   subject_ids: Vec<str> = [], valid_to: Option<str> = .None,
   source_type: str = "inferred", written_by: str = "agent",
   payload: Map<str, std.json.Value> = Map.new(),
+  status: str = "active",
+  salience: f64 = 0.0,
+  stability: f64 = 1.0,
+  last_reviewed_day: u64 = 0,
+  use_count: u64 = 0,
+  cues: Cues = Cues {},
+  supersedes: Option<str> = .None,
+  superseded_by: Option<str> = .None,
+  change_reason: Option<str> = .None,
+  change_note: bool = false,
+}
+
+pub fn Fact.has_wire_phase3_metadata(f: Fact) -> bool {
+  f.status != "active" || f.salience > 0.0 || f.stability != 1.0 ||
+    f.use_count > 0 || !f.cues.is_empty() ||
+    f.supersedes.is_some() || f.superseded_by.is_some() ||
+    f.change_reason.is_some() || f.change_note
+}
+
+pub fn Fact.has_phase3_metadata(f: Fact) -> bool {
+  f.last_reviewed_day > 0 || f.has_wire_phase3_metadata()
 }
 
 fn Fact.has_extra_metadata(f: Fact) -> bool {
   f.kind != "fact" || f.channel_id.is_some() || !f.subject_ids.is_empty() ||
-    f.valid_to.is_some() || !f.payload.is_empty()
+    f.valid_to.is_some() || !f.payload.is_empty() || f.has_phase3_metadata()
+}
+
+pub fn encode_fact_wire(fact: Fact, include_weights: bool) -> str {
+  let out = "{\"id\":${std.json.encode(fact.id)}"
+  out.push(",\"mind\":${std.json.encode(fact.mind)}")
+  out.push(",\"content\":${std.json.encode(fact.content)}")
+  out.push(",\"recorded_at\":${std.json.encode(fact.recorded_at)}")
+  out.push(",\"updated_at\":${std.json.encode(fact.updated_at)}")
+  out.push(",\"kind\":${std.json.encode(fact.kind)}")
+  out.push(",\"pinned\":${fact.pinned}")
+  out.push(",\"channel_id\":${std.json.encode(fact.channel_id)}")
+  out.push(",\"subject_ids\":${std.json.encode(fact.subject_ids)}")
+  out.push(",\"valid_to\":${std.json.encode(fact.valid_to)}")
+  out.push(",\"source_type\":${std.json.encode(fact.source_type)}")
+  out.push(",\"written_by\":${std.json.encode(fact.written_by)}")
+  out.push(",\"payload\":${std.json.encode(fact.payload)}")
+  if include_weights || fact.has_wire_phase3_metadata() {
+    out.push(",\"status\":${std.json.encode(fact.status)}")
+    out.push(",\"salience\":${std.json.encode(fact.salience)}")
+    out.push(",\"stability\":${std.json.encode(fact.stability)}")
+    out.push(",\"last_reviewed_day\":${fact.last_reviewed_day}")
+    out.push(",\"use_count\":${fact.use_count}")
+    out.push(",\"cues\":${std.json.encode(fact.cues)}")
+    out.push(",\"supersedes\":${std.json.encode(fact.supersedes)}")
+    out.push(",\"superseded_by\":${std.json.encode(fact.superseded_by)}")
+    out.push(",\"change_reason\":${std.json.encode(fact.change_reason)}")
+    out.push(",\"change_note\":${fact.change_note}")
+  }
+  out.push("}")
+  out
+}
+
+pub fn encode_page_wire(memories: Vec<Fact>, next: Option<str>, include_weights: bool) -> str {
+  let items = Vec.new<str>()
+  for m in memories {
+    items.push(encode_fact_wire(m, include_weights))
+  }
+  "{\"memories\":[${std.text.join(items, ",")}],\"next\":${std.json.encode(next)}}"
 }
 
 pub fn markdown(id: str, recorded: str, content: str, pinned: bool) -> str {
@@ -228,11 +362,41 @@ fn encode_toml_value(value: std.json.Value) -> str fails { Invalid } {
   encode_toml_value_at(value, 0)?
 }
 
+fn format_toml_f64(x: f64) -> str fails { Invalid } {
+  if !std.f64.is_finite(x) { fail Invalid {} }
+  let s = std.json.encode(x)
+  if !s.contains(".") && !s.contains("e") && !s.contains("E") {
+    s.push(".0")
+  }
+  s
+}
+
+fn encode_toml_str_list(items: Vec<str>) -> str {
+  let parts = Vec.new<str>()
+  for s in items { parts.push(toml_quote(s)) }
+  "[${std.text.join(parts, ", ")}]"
+}
+
+fn parse_canonical_uuid_checked(text: str) -> str fails { Invalid } {
+  let parsed: Option<std.Uuid> = try std.Uuid.parse(text)
+  let .Some(u) = parsed else { fail Invalid {} }
+  if u.text() != text { fail Invalid {} }
+  text.clone()
+}
+
 pub fn render_fact_with_stamps(fact: Fact, stamp: str, valid_to_stamp: Option<str>, content: str, pinned: bool, explicit_pin: bool) -> str fails { Invalid } {
-  if !valid_kind(fact.kind) || !valid_source_type(fact.source_type) { fail Invalid {} }
+  if !valid_kind(fact.kind) || !valid_source_type(fact.source_type) || !valid_status(fact.status) { fail Invalid {} }
+  if !std.f64.is_finite(fact.salience) || fact.salience < 0.0 || fact.salience > 1.0 { fail Invalid {} }
+  if !std.f64.is_finite(fact.stability) || fact.stability <= 0.0 || fact.stability > MAX_STABILITY { fail Invalid {} }
+  if !valid_cues(fact.cues) { fail Invalid {} }
+  if (fact.status == "superseded") != fact.superseded_by.is_some() { fail Invalid {} }
+  if fact.supersedes is .Some(sup) { let _ = parse_canonical_uuid_checked(sup)? }
+  if fact.superseded_by is .Some(by) { let _ = parse_canonical_uuid_checked(by)? }
+  if fact.change_reason is .Some(cr) && !valid_change_reason(cr) { fail Invalid {} }
   let is_minimal_note = fact.written_by == "person" && fact.source_type == "user_stated" &&
                         fact.channel_id.is_none() && fact.subject_ids.is_empty() &&
-                        fact.valid_to.is_none() && fact.payload.is_empty()
+                        fact.valid_to.is_none() && fact.payload.is_empty() &&
+                        !fact.has_phase3_metadata()
   if is_minimal_note {
     return note_markdown_kind(fact.kind, fact.id, stamp, content, pinned, explicit_pin || pinned)
   }
@@ -250,6 +414,41 @@ pub fn render_fact_with_stamps(fact: Fact, stamp: str, valid_to_stamp: Option<st
   if fact.valid_to is .Some(vt) {
     let raw_vt = valid_to_stamp ?? vt
     header.push("valid_to = $raw_vt\n")
+  }
+  if fact.status != "active" {
+    header.push("status = ${toml_quote(fact.status)}\n")
+  }
+  if fact.salience > 0.0 {
+    header.push("salience = ${format_toml_f64(fact.salience)?}\n")
+  }
+  if fact.stability != 1.0 {
+    header.push("stability = ${format_toml_f64(fact.stability)?}\n")
+  }
+  if fact.last_reviewed_day > 0 {
+    header.push("last_reviewed_day = ${fact.last_reviewed_day}\n")
+  }
+  if fact.use_count > 0 {
+    header.push("use_count = ${fact.use_count}\n")
+  }
+  if fact.supersedes is .Some(sup) {
+    header.push("supersedes = ${toml_quote(sup)}\n")
+  }
+  if fact.superseded_by is .Some(by) {
+    header.push("superseded_by = ${toml_quote(by)}\n")
+  }
+  if fact.change_reason is .Some(cr) {
+    header.push("change_reason = ${toml_quote(cr)}\n")
+  }
+  if fact.change_note {
+    header.push("change_note = true\n")
+  }
+  if !fact.cues.is_empty() {
+    header.push("[cues]\n")
+    if !fact.cues.who.is_empty() { header.push("who = ${encode_toml_str_list(fact.cues.who)}\n") }
+    if !fact.cues.where_at.is_empty() { header.push("where = ${encode_toml_str_list(fact.cues.where_at)}\n") }
+    if !fact.cues.task.is_empty() { header.push("task = ${encode_toml_str_list(fact.cues.task)}\n") }
+    if !fact.cues.entities.is_empty() { header.push("entities = ${encode_toml_str_list(fact.cues.entities)}\n") }
+    if !fact.cues.topic.is_empty() { header.push("topic = ${encode_toml_str_list(fact.cues.topic)}\n") }
   }
   if !fact.payload.is_empty() {
     header.push("[payload]\n")
@@ -504,6 +703,48 @@ fn parse_canonical_uuid(text: str) -> str fails { Invalid, std.Malformed } {
   text.clone()
 }
 
+@derive(Copy)
+enum TomlSection { Top, Cues, Payload }
+
+fn parse_toml_u64(raw_val: str) -> u64 fails { Invalid } {
+  if raw_val.is_empty() { fail Invalid {} }
+  if raw_val.len() > 1 && raw_val.byte(0) == 48 { fail Invalid {} }
+  for i in 0..raw_val.len() {
+    if !std.text.is_ascii_digit(raw_val.byte(i)) { fail Invalid {} }
+  }
+  let parsed: Option<u64> = try std.num.parse_u64(raw_val)
+  let .Some(n) = parsed else { fail Invalid {} }
+  n
+}
+
+fn parse_toml_f64(raw_val: str) -> f64 fails { Invalid } {
+  let vc = TomlCursor { text: raw_val.clone(), pos: 0 }
+  let v = vc.read_value(0)?
+  vc.skip_ws()
+  if vc.pos != vc.text.len() { fail Invalid {} }
+  let .Number { value: n } = v else { fail Invalid {} }
+  let parsed: Option<f64> = try std.num.parse_f64(n.text)
+  let .Some(f) = parsed else { fail Invalid {} }
+  if !std.f64.is_finite(f) { fail Invalid {} }
+  f
+}
+
+fn parse_toml_cue_list(raw_val: str) -> Vec<str> fails { Invalid } {
+  let vc = TomlCursor { text: raw_val.clone(), pos: 0 }
+  let v = vc.read_value(0)?
+  vc.skip_ws()
+  if vc.pos != vc.text.len() { fail Invalid {} }
+  let .List { items } = v else { fail Invalid {} }
+  if items.len() > MAX_CUE_ITEMS { fail Invalid {} }
+  let out = Vec.new<str>()
+  for i in 0..items.len() {
+    let .Str { value: s } = items[i] else { fail Invalid {} }
+    out.push(s.clone())
+  }
+  if !valid_cue_list(out) { fail Invalid {} }
+  out
+}
+
 /// Decode a supported file against its expected UUID and supplied mind and modification time.
 pub fn parse_fact(file: str, id: str, agent: str, updated: str) -> StoredFact fails { Invalid, std.Malformed } {
   if std.Uuid.parse(id)?.text() != id { fail Invalid {} }
@@ -548,20 +789,55 @@ pub fn parse_fact(file: str, id: str, agent: str, updated: str) -> StoredFact fa
   let got_channel: Option<str> = .None
   let got_valid_to: Option<str> = .None
   let got_valid_to_stamp: Option<str> = .None
+  let got_status = "active"
+  let got_salience = 0.0
+  let got_stability = 1.0
+  let got_last_reviewed_day: u64 = 0
+  let got_use_count: u64 = 0
+  let got_supersedes: Option<str> = .None
+  let got_superseded_by: Option<str> = .None
+  let got_change_reason: Option<str> = .None
+  let got_change_note = false
+  let got_cues = Cues {}
   let payload = Map.new<str, std.json.Value>()
-  let in_payload = false
+  let section: TomlSection = .Top
+  let seen_cues_table = false
+  let seen_payload_table = false
+  let seen_phase3 = false
   let seen_top = Set.new<str>()
+  let seen_cues_keys = Set.new<str>()
 
   for line in lines {
     if line.is_empty() { fail Invalid {} }
+    if line == "[cues]" {
+      if seen_cues_table { fail Invalid {} }
+      seen_cues_table = true
+      seen_phase3 = true
+      section = .Cues
+      continue
+    }
     if line == "[payload]" {
-      if in_payload { fail Invalid {} }
-      in_payload = true
+      if seen_payload_table { fail Invalid {} }
+      seen_payload_table = true
+      section = .Payload
       continue
     }
     if line.starts_with("[") || line.starts_with("#") { fail Invalid {} }
     let (key, raw_val) = parse_toml_kv(line)?
-    if in_payload {
+    if section is .Cues {
+      if !seen_cues_keys.insert(key.clone()) { fail Invalid {} }
+      let list = parse_toml_cue_list(raw_val)?
+      match key {
+        "who" => { got_cues.who = move list },
+        "where" => { got_cues.where_at = move list },
+        "task" => { got_cues.task = move list },
+        "entities" => { got_cues.entities = move list },
+        "topic" => { got_cues.topic = move list },
+        _ => fail Invalid {},
+      }
+      continue
+    }
+    if section is .Payload {
       if payload.contains(key) { fail Invalid {} }
       let vc = TomlCursor { text: raw_val, pos: 0 }
       let val = vc.read_value(0)?
@@ -638,6 +914,64 @@ pub fn parse_fact(file: str, id: str, agent: str, updated: str) -> StoredFact fa
         got_valid_to = .Some(timestamp(parsed.ns))
         got_valid_to_stamp = .Some(raw_val)
       },
+      "status" => {
+        seen_phase3 = true
+        let vc = TomlCursor { text: raw_val, pos: 0 }
+        let s = vc.read_string()?
+        vc.skip_ws()
+        if vc.pos != vc.text.len() || !valid_status(s) { fail Invalid {} }
+        got_status = s
+      },
+      "salience" => {
+        seen_phase3 = true
+        let f = parse_toml_f64(raw_val)?
+        if f < 0.0 || f > 1.0 { fail Invalid {} }
+        got_salience = f
+      },
+      "stability" => {
+        seen_phase3 = true
+        let f = parse_toml_f64(raw_val)?
+        if f <= 0.0 || f > MAX_STABILITY { fail Invalid {} }
+        got_stability = f
+      },
+      "last_reviewed_day" => {
+        seen_phase3 = true
+        got_last_reviewed_day = parse_toml_u64(raw_val)?
+      },
+      "use_count" => {
+        seen_phase3 = true
+        got_use_count = parse_toml_u64(raw_val)?
+      },
+      "supersedes" => {
+        seen_phase3 = true
+        let vc = TomlCursor { text: raw_val, pos: 0 }
+        let s = vc.read_string()?
+        vc.skip_ws()
+        if vc.pos != vc.text.len() { fail Invalid {} }
+        got_supersedes = .Some(parse_canonical_uuid(s)?)
+      },
+      "superseded_by" => {
+        seen_phase3 = true
+        let vc = TomlCursor { text: raw_val, pos: 0 }
+        let s = vc.read_string()?
+        vc.skip_ws()
+        if vc.pos != vc.text.len() { fail Invalid {} }
+        got_superseded_by = .Some(parse_canonical_uuid(s)?)
+      },
+      "change_reason" => {
+        seen_phase3 = true
+        let vc = TomlCursor { text: raw_val, pos: 0 }
+        let s = vc.read_string()?
+        vc.skip_ws()
+        if vc.pos != vc.text.len() || !valid_change_reason(s) { fail Invalid {} }
+        got_change_reason = .Some(s)
+      },
+      "change_note" => {
+        seen_phase3 = true
+        if raw_val == "true" { got_change_note = true }
+        else if raw_val == "false" { got_change_note = false }
+        else { fail Invalid {} }
+      },
       _ => fail Invalid {},
     }
   }
@@ -647,10 +981,10 @@ pub fn parse_fact(file: str, id: str, agent: str, updated: str) -> StoredFact fa
   let .Some(stamp) = got_stamp else { fail Invalid {} }
   let recorded = std.time.parse_rfc3339(stamp)?
 
-  // Determine whether this is a minimal person note (no written_by / source_type / subject_ids)
+  // Determine whether this is a minimal person note (no written_by / source_type / subject_ids / Phase 3 metadata)
   let is_minimal_note = got_written_by.is_none() && got_source_type.is_none() &&
                         got_subjects.is_none() && got_channel.is_none() &&
-                        got_valid_to.is_none() && payload.is_empty()
+                        got_valid_to.is_none() && payload.is_empty() && !seen_phase3
   if is_minimal_note {
     let explicit_pin = got_pinned.is_some()
     let pinned = got_pinned ?? false
@@ -668,12 +1002,17 @@ pub fn parse_fact(file: str, id: str, agent: str, updated: str) -> StoredFact fa
   let .Some(source_type) = got_source_type else { fail Invalid {} }
   let .Some(pinned) = got_pinned else { fail Invalid {} }
   let .Some(subject_ids) = got_subjects else { fail Invalid {} }
+  if (got_status == "superseded") != got_superseded_by.is_some() { fail Invalid {} }
 
   let fact = Fact {
     id: id.clone(), mind: agent.clone(), content,
     recorded_at: timestamp(recorded.ns), updated_at: updated.clone(),
     kind, pinned, channel_id: got_channel, subject_ids, valid_to: got_valid_to,
     source_type, written_by, payload,
+    status: got_status, salience: got_salience, stability: got_stability,
+    last_reviewed_day: got_last_reviewed_day, use_count: got_use_count,
+    cues: got_cues, supersedes: got_supersedes, superseded_by: got_superseded_by,
+    change_reason: got_change_reason, change_note: got_change_note,
   }
   StoredFact { fact, recorded, stamp, explicit_pin: true, valid_to_stamp: got_valid_to_stamp }
 }
@@ -700,7 +1039,7 @@ pub fn declared_fact(file: str, agent: str) -> StoredFact fails { Invalid, std.M
   if close < 4 { fail Invalid {} }
   let header = file[4..close].clone()
   for line in header.split("\n") {
-    if line == "[payload]" { break }
+    if line.starts_with("[") { break }
     if line.starts_with("id = ") {
       let vc = TomlCursor { text: line[5..line.len()].clone(), pos: 0 }
       let id = vc.read_string()?

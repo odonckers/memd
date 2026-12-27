@@ -116,16 +116,28 @@ fn mcp_initialize(params: Option<std.json.Cursor>) -> str {
   out.finish()
 }
 
+fn mcp_cues_schema() -> str {
+  "{\"type\":\"object\",\"properties\":{\"who\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"where\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"task\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"entities\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"topic\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"additionalProperties\":false,\"description\":\"Optional structured recall cues (who, where, task, entities, topic).\"}"
+}
+
+fn mcp_outcome_signals_schema() -> str {
+  "{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"correction\",\"high_stakes\",\"surprise\",\"confirmation\"]},\"description\":\"Optional server-observed outcome signals for write-once salience.\"}"
+}
+
 fn mcp_tools_list() -> str {
+  let cues_s = mcp_cues_schema()
+  let sig_s = mcp_outcome_signals_schema()
   let tools = "{\"tools\":["
   tools.push("{\"name\":\"memory_capabilities\",\"description\":\"Inspect memd protocol versions and advertised operations.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}},")
-  tools.push("{\"name\":\"memory_remember\",\"description\":\"Store a new memory record and return its server-assigned UUID.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"content\":{\"type\":\"string\",\"description\":\"Memory text (1-20000 characters).\"},\"kind\":{\"type\":\"string\",\"description\":\"Memory kind (fact, episode, intent, skill, trait, narrative, belief).\"},\"channel_id\":{\"type\":\"string\",\"description\":\"Optional channel UUID.\"},\"subject_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Optional list of up to 50 subject UUIDs.\"},\"valid_to\":{\"type\":\"string\",\"description\":\"Optional RFC 3339 expiry or deadline timestamp.\"},\"source_type\":{\"type\":\"string\",\"description\":\"Optional source type (default inferred).\"},\"payload\":{\"type\":\"object\",\"description\":\"Optional structured metadata object (no nulls, signed 64-bit ints).\"}},\"required\":[\"content\"],\"additionalProperties\":false}},")
-  tools.push("{\"name\":\"memory_read\",\"description\":\"Read one memory record by UUID.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"Canonical UUID of the memory.\"}},\"required\":[\"id\"],\"additionalProperties\":false}},")
-  tools.push("{\"name\":\"memory_edit\",\"description\":\"Update the content or metadata of an existing memory record.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"Canonical UUID of the memory.\"},\"content\":{\"type\":\"string\",\"description\":\"Replacement text (1-20000 characters).\"},\"kind\":{\"type\":\"string\",\"description\":\"Memory kind (fact, episode, intent, skill, trait, narrative, belief).\"},\"channel_id\":{\"type\":[\"string\",\"null\"],\"description\":\"Channel UUID, or null to clear.\"},\"subject_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Replacement list of up to 50 subject UUIDs.\"},\"valid_to\":{\"type\":[\"string\",\"null\"],\"description\":\"RFC 3339 timestamp, or null to clear.\"},\"source_type\":{\"type\":\"string\",\"description\":\"Replacement source type.\"},\"payload\":{\"type\":\"object\",\"description\":\"Replacement metadata object.\"}},\"required\":[\"id\"],\"additionalProperties\":false}},")
+  tools.push("{\"name\":\"memory_remember\",\"description\":\"Store a new memory record and return its server-assigned UUID.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"content\":{\"type\":\"string\",\"description\":\"Memory text (1-20000 characters).\"},\"kind\":{\"type\":\"string\",\"description\":\"Memory kind (fact, episode, intent, skill, trait, narrative, belief).\"},\"channel_id\":{\"type\":\"string\",\"description\":\"Optional channel UUID.\"},\"subject_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Optional list of up to 50 subject UUIDs.\"},\"valid_to\":{\"type\":\"string\",\"description\":\"Optional RFC 3339 expiry or deadline timestamp.\"},\"source_type\":{\"type\":\"string\",\"description\":\"Optional source type (default inferred).\"},\"payload\":{\"type\":\"object\",\"description\":\"Optional structured metadata object (no nulls, signed 64-bit ints).\"},\"cues\":$cues_s,\"outcome_signals\":$sig_s},\"required\":[\"content\"],\"additionalProperties\":false}},")
+  tools.push("{\"name\":\"memory_read\",\"description\":\"Read one memory record by UUID.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"Canonical UUID of the memory.\"},\"include_weights\":{\"type\":\"boolean\",\"description\":\"Optional flag to include DSR and salience weights even on default records.\"}},\"required\":[\"id\"],\"additionalProperties\":false}},")
+  tools.push("{\"name\":\"memory_edit\",\"description\":\"Update the content or metadata of an existing memory record.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"Canonical UUID of the memory.\"},\"content\":{\"type\":\"string\",\"description\":\"Replacement text (1-20000 characters).\"},\"kind\":{\"type\":\"string\",\"description\":\"Memory kind (fact, episode, intent, skill, trait, narrative, belief).\"},\"channel_id\":{\"type\":[\"string\",\"null\"],\"description\":\"Channel UUID, or null to clear.\"},\"subject_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Replacement list of up to 50 subject UUIDs.\"},\"valid_to\":{\"type\":[\"string\",\"null\"],\"description\":\"RFC 3339 timestamp, or null to clear.\"},\"source_type\":{\"type\":\"string\",\"description\":\"Replacement source type.\"},\"payload\":{\"type\":\"object\",\"description\":\"Replacement metadata object.\"},\"cues\":$cues_s},\"required\":[\"id\"],\"additionalProperties\":false}},")
   tools.push("{\"name\":\"memory_pin\",\"description\":\"Pin or unpin a memory record for standing priming.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"Canonical UUID of the memory.\"},\"pinned\":{\"type\":\"boolean\",\"description\":\"True to pin, false to unpin.\"}},\"required\":[\"id\",\"pinned\"],\"additionalProperties\":false}},")
   tools.push("{\"name\":\"memory_forget\",\"description\":\"Archive a memory record into forgotten/ without deleting history.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"Canonical UUID of the memory.\"}},\"required\":[\"id\"],\"additionalProperties\":false}},")
-  tools.push("{\"name\":\"memory_recall\",\"description\":\"Search or chronologically list memories in the agent's mind.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\",\"description\":\"Optional search query.\"},\"kind\":{\"type\":\"string\",\"description\":\"Optional filter for memory kind.\"},\"pinned\":{\"type\":\"boolean\",\"description\":\"Optional filter for pinned records only.\"},\"limit\":{\"type\":\"integer\",\"description\":\"Page size (1-500, default 50).\"},\"cursor\":{\"type\":\"string\",\"description\":\"Opaque pagination cursor from a previous page.\"}},\"additionalProperties\":false}},")
-  tools.push("{\"name\":\"memory_prime\",\"description\":\"Assemble standing and cued memory layers for an incoming event.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\",\"description\":\"Event text to cue recall (1-20000 characters).\"},\"standing_budget\":{\"type\":\"integer\",\"description\":\"Token budget for standing layer (0-20000).\"},\"cued_budget\":{\"type\":\"integer\",\"description\":\"Token budget for cued layer (0-20000).\"},\"standing_hash\":{\"type\":\"string\",\"description\":\"Optional cached standing hash.\"}},\"required\":[\"text\"],\"additionalProperties\":false}}")
+  tools.push("{\"name\":\"memory_recall\",\"description\":\"Search or chronologically list memories in the agent's mind.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\",\"description\":\"Optional search query.\"},\"kind\":{\"type\":\"string\",\"description\":\"Optional filter for memory kind.\"},\"pinned\":{\"type\":\"boolean\",\"description\":\"Optional filter for pinned records only.\"},\"cue\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Optional cue filters (term or field:value).\"},\"include_superseded\":{\"type\":\"boolean\",\"description\":\"Optional flag to include superseded records.\"},\"include_weights\":{\"type\":\"boolean\",\"description\":\"Optional flag to include DSR and salience weights.\"},\"limit\":{\"type\":\"integer\",\"description\":\"Page size (1-500, default 50).\"},\"cursor\":{\"type\":\"string\",\"description\":\"Opaque pagination cursor from a previous page.\"}},\"additionalProperties\":false}},")
+  tools.push("{\"name\":\"memory_prime\",\"description\":\"Assemble standing and cued memory layers for an incoming event.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\",\"description\":\"Event text to cue recall (1-20000 characters).\"},\"cues\":$cues_s,\"standing_budget\":{\"type\":\"integer\",\"description\":\"Token budget for standing layer (0-20000).\"},\"cued_budget\":{\"type\":\"integer\",\"description\":\"Token budget for cued layer (0-20000).\"},\"standing_hash\":{\"type\":\"string\",\"description\":\"Optional cached standing hash.\"}},\"required\":[\"text\"],\"additionalProperties\":false}},")
+  tools.push("{\"name\":\"memory_supersede\",\"description\":\"Supersede an active memory with a replacement record and a non-fading Was/Now/Because change note.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"Canonical UUID of the memory to supersede.\"},\"content\":{\"type\":\"string\",\"description\":\"Replacement memory text (1-20000 characters).\"},\"reason\":{\"type\":\"string\",\"description\":\"Why the memory changed (1-2000 characters).\"},\"kind\":{\"type\":\"string\",\"description\":\"Optional replacement memory kind.\"},\"channel_id\":{\"type\":\"string\",\"description\":\"Optional channel UUID.\"},\"subject_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Optional list of up to 50 subject UUIDs.\"},\"valid_to\":{\"type\":\"string\",\"description\":\"Optional RFC 3339 expiry or deadline timestamp.\"},\"source_type\":{\"type\":\"string\",\"description\":\"Optional source type (default inferred).\"},\"payload\":{\"type\":\"object\",\"description\":\"Optional structured metadata object.\"},\"cues\":$cues_s,\"outcome_signals\":$sig_s},\"required\":[\"id\",\"content\",\"reason\"],\"additionalProperties\":false}},")
+  tools.push("{\"name\":\"memory_use\",\"description\":\"Record spaced use, person confirmation, or correction on an active memory to update DSR stability.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"Canonical UUID of the active memory.\"},\"outcome\":{\"type\":\"string\",\"enum\":[\"used\",\"confirmed\",\"corrected\"],\"description\":\"Use outcome: used, confirmed, or corrected.\"}},\"required\":[\"id\",\"outcome\"],\"additionalProperties\":false}}")
   tools.push("]}")
   tools
 }
@@ -172,7 +184,15 @@ fn mcp_opt_str_strict(args: std.json.Cursor, key: str) -> Option<Option<str>> {
   .Some(.Some(s))
 }
 
-fn mcp_opt_nullable_str_raw(args: std.json.Cursor, key: str) -> Option<Option<str>> {
+fn mcp_opt_uuid_strict(args: std.json.Cursor, key: str) -> Option<Option<str>> {
+  let .Some(opt) = mcp_opt_str_strict(args, key) else { return .None }
+  let .Some(s) = opt else { return .Some(.None) }
+  let parsed: Option<std.Uuid> = try std.Uuid.parse(s)
+  let .Some(uuid) = parsed else { return .None }
+  .Some(.Some(uuid.text()))
+}
+
+fn mcp_opt_nullable_uuid_raw(args: std.json.Cursor, key: str) -> Option<Option<str>> {
   let res: Option<Option<std.json.Cursor>> = try args.get_field(key)
   let .Some(opt) = res else { return .None }
   let .Some(cur) = opt else { return .Some(.None) }
@@ -180,7 +200,59 @@ fn mcp_opt_nullable_str_raw(args: std.json.Cursor, key: str) -> Option<Option<st
   if k_opt == .Some(.Null) { return .Some(.Some("null")) }
   let val: Option<str> = try cur.as_str()
   let .Some(s) = val else { return .None }
+  let parsed: Option<std.Uuid> = try std.Uuid.parse(s)
+  let .Some(uuid) = parsed else { return .None }
+  .Some(.Some(std.json.encode(uuid.text())))
+}
+
+fn mcp_opt_rfc3339_strict(args: std.json.Cursor, key: str) -> Option<Option<str>> {
+  let .Some(opt) = mcp_opt_str_strict(args, key) else { return .None }
+  let .Some(s) = opt else { return .Some(.None) }
+  let parsed: Option<std.time.Timestamp> = try std.time.parse_rfc3339(s)
+  let .Some(_) = parsed else { return .None }
+  .Some(.Some(s))
+}
+
+fn mcp_opt_nullable_rfc3339_raw(args: std.json.Cursor, key: str) -> Option<Option<str>> {
+  let res: Option<Option<std.json.Cursor>> = try args.get_field(key)
+  let .Some(opt) = res else { return .None }
+  let .Some(cur) = opt else { return .Some(.None) }
+  let k_opt: Option<std.json.Kind> = try cur.kind()
+  if k_opt == .Some(.Null) { return .Some(.Some("null")) }
+  let val: Option<str> = try cur.as_str()
+  let .Some(s) = val else { return .None }
+  let parsed: Option<std.time.Timestamp> = try std.time.parse_rfc3339(s)
+  let .Some(_) = parsed else { return .None }
   .Some(.Some(std.json.encode(s)))
+}
+
+fn mcp_opt_source_type_strict(args: std.json.Cursor, key: str) -> Option<Option<str>> {
+  let .Some(opt) = mcp_opt_str_strict(args, key) else { return .None }
+  let .Some(s) = opt else { return .Some(.None) }
+  if !store.valid_source_type(s) { return .None }
+  .Some(.Some(s))
+}
+
+fn mcp_opt_subjects_raw(args: std.json.Cursor, key: str) -> Option<Option<str>> {
+  let res: Option<Option<std.json.Cursor>> = try args.get_field(key)
+  let .Some(opt) = res else { return .None }
+  let .Some(cur) = opt else { return .Some(.None) }
+  let decoded: Option<Option<Vec<str>>> = try decode_subjects(cur)
+  let .Some(.Some(subs)) = decoded else { return .None }
+  let parts = Vec.new<str>()
+  for s in subs { parts.push(std.json.encode(s)) }
+  .Some(.Some("[${std.text.join(parts, ",")}]"))
+}
+
+fn mcp_opt_payload_raw(args: std.json.Cursor, key: str) -> Option<Option<str>> {
+  let res: Option<Option<std.json.Cursor>> = try args.get_field(key)
+  let .Some(opt) = res else { return .None }
+  let .Some(cur) = opt else { return .Some(.None) }
+  let decoded: Option<Option<Map<str, std.json.Value>>> = try decode_payload_map(cur)
+  let .Some(.Some(_)) = decoded else { return .None }
+  let raw_opt: Option<str> = try { std.text.from_utf8_slice(cur.raw()?)? }
+  let .Some(raw) = raw_opt else { return .None }
+  .Some(.Some(raw))
 }
 
 fn mcp_opt_bool_strict(args: std.json.Cursor, key: str) -> Option<Option<bool>> {
@@ -201,35 +273,49 @@ fn mcp_opt_u64_strict(args: std.json.Cursor, key: str) -> Option<Option<u64>> {
   .Some(.Some(n))
 }
 
-fn mcp_opt_str_array_raw(args: std.json.Cursor, key: str) -> Option<Option<str>> {
+fn mcp_opt_cues_raw(args: std.json.Cursor, key: str) -> Option<Option<str>> {
   let res: Option<Option<std.json.Cursor>> = try args.get_field(key)
   let .Some(opt) = res else { return .None }
   let .Some(cur) = opt else { return .Some(.None) }
+  let decoded: Option<Option<store.Cues>> = try decode_cues(cur)
+  let .Some(.Some(_)) = decoded else { return .None }
+  let raw_opt: Option<str> = try { std.text.from_utf8_slice(cur.raw()?)? }
+  let .Some(raw) = raw_opt else { return .None }
+  .Some(.Some(raw))
+}
+
+fn mcp_opt_outcome_signals_raw(args: std.json.Cursor, key: str) -> Option<Option<str>> {
+  let res: Option<Option<std.json.Cursor>> = try args.get_field(key)
+  let .Some(opt) = res else { return .None }
+  let .Some(cur) = opt else { return .Some(.None) }
+  let decoded: Option<Option<Vec<str>>> = try decode_outcome_signals(cur)
+  let .Some(.Some(signals)) = decoded else { return .None }
+  let parts = Vec.new<str>()
+  for s in signals { parts.push(std.json.encode(s)) }
+  .Some(.Some("[${std.text.join(parts, ",")}]"))
+}
+
+fn mcp_opt_cue_filters(args: std.json.Cursor, key: str) -> Option<Vec<str>> {
+  let res: Option<Option<std.json.Cursor>> = try args.get_field(key)
+  let .Some(opt) = res else { return .None }
+  let .Some(cur) = opt else { return .Some([]) }
   let k_opt: Option<std.json.Kind> = try cur.kind()
   if k_opt != .Some(.Array) { return .None }
   let iter = cur
-  let parts = Vec.new<str>()
+  let out = Vec.new<str>()
+  let tmp_cues = store.Cues {}
+  let tmp_any = Vec.new<str>()
   let ok: Option<bool> = try {
     loop {
       let .Some(item) = iter.next_elem()? else { break }
       let s = item.as_str()?
-      parts.push(std.json.encode(s))
+      if !parse_cue_query_param(s, mut tmp_cues, mut tmp_any) { return .None }
+      out.push(s)
     }
     true
   }
   if ok != .Some(true) { return .None }
-  .Some(.Some("[${std.text.join(parts, ",")}]"))
-}
-
-fn mcp_opt_object_raw(args: std.json.Cursor, key: str) -> Option<Option<str>> {
-  let res: Option<Option<std.json.Cursor>> = try args.get_field(key)
-  let .Some(opt) = res else { return .None }
-  let .Some(cur) = opt else { return .Some(.None) }
-  let k_opt: Option<std.json.Kind> = try cur.kind()
-  if k_opt != .Some(.Object) { return .None }
-  let raw_opt: Option<str> = try { std.text.from_utf8_slice(cur.raw()?)? }
-  let .Some(raw) = raw_opt else { return .None }
-  .Some(.Some(raw))
+  .Some(out)
 }
 
 fn mcp_plan_tool(id_raw: str, params: std.json.Cursor) -> McpAction {
@@ -252,11 +338,14 @@ fn mcp_plan_tool(id_raw: str, params: std.json.Cursor) -> McpAction {
   }
   if name == "memory_remember" {
     let .Some(args) = args_opt else { return .Respond { json: rpc_err(id_raw, -32602, "Missing arguments.") } }
-    if !mcp_only_args(args, ["content", "kind", "channel_id", "subject_ids", "valid_to", "source_type", "payload"]) {
+    if !mcp_only_args(args, ["content", "kind", "channel_id", "subject_ids", "valid_to", "source_type", "payload", "cues", "outcome_signals"]) {
       return .Respond { json: rpc_err(id_raw, -32602, "Unknown or duplicate argument.") }
     }
     let .Some(content) = mcp_req_str(args, "content") else {
       return .Respond { json: rpc_err(id_raw, -32602, "Missing required string field `content`.") }
+    }
+    if !valid_content(content) {
+      return .Respond { json: rpc_err(id_raw, -32602, "Field `content` must be 1 to 20000 characters.") }
     }
     let .Some(kind_opt) = mcp_opt_str_strict(args, "kind") else {
       return .Respond { json: rpc_err(id_raw, -32602, "Field `kind` must be a string.") }
@@ -265,20 +354,26 @@ fn mcp_plan_tool(id_raw: str, params: std.json.Cursor) -> McpAction {
     if !store.valid_kind(kind) {
       return .Respond { json: rpc_err(id_raw, -32602, "Field `kind` must be fact, episode, intent, skill, trait, narrative or belief.") }
     }
-    let .Some(ch_opt) = mcp_opt_str_strict(args, "channel_id") else {
-      return .Respond { json: rpc_err(id_raw, -32602, "Field `channel_id` must be a string.") }
+    let .Some(ch_opt) = mcp_opt_uuid_strict(args, "channel_id") else {
+      return .Respond { json: rpc_err(id_raw, -32602, "Field `channel_id` must be a valid UUID.") }
     }
-    let .Some(subs_opt) = mcp_opt_str_array_raw(args, "subject_ids") else {
-      return .Respond { json: rpc_err(id_raw, -32602, "Field `subject_ids` must be an array of strings.") }
+    let .Some(subs_opt) = mcp_opt_subjects_raw(args, "subject_ids") else {
+      return .Respond { json: rpc_err(id_raw, -32602, "Field `subject_ids` must be a list of up to 50 UUIDs.") }
     }
-    let .Some(vt_opt) = mcp_opt_str_strict(args, "valid_to") else {
-      return .Respond { json: rpc_err(id_raw, -32602, "Field `valid_to` must be a string.") }
+    let .Some(vt_opt) = mcp_opt_rfc3339_strict(args, "valid_to") else {
+      return .Respond { json: rpc_err(id_raw, -32602, "Field `valid_to` must be an RFC 3339 timestamp.") }
     }
-    let .Some(st_opt) = mcp_opt_str_strict(args, "source_type") else {
-      return .Respond { json: rpc_err(id_raw, -32602, "Field `source_type` must be a string.") }
+    let .Some(st_opt) = mcp_opt_source_type_strict(args, "source_type") else {
+      return .Respond { json: rpc_err(id_raw, -32602, "Field `source_type` must be a valid non-empty string of at most 64 bytes.") }
     }
-    let .Some(pl_opt) = mcp_opt_object_raw(args, "payload") else {
-      return .Respond { json: rpc_err(id_raw, -32602, "Field `payload` must be an object.") }
+    let .Some(pl_opt) = mcp_opt_payload_raw(args, "payload") else {
+      return .Respond { json: rpc_err(id_raw, -32602, "Field `payload` must be an object with no null in it and no integer outside the signed 64-bit range.") }
+    }
+    let .Some(cues_opt) = mcp_opt_cues_raw(args, "cues") else {
+      return .Respond { json: rpc_err(id_raw, -32602, "Field `cues` must be a valid cues object.") }
+    }
+    let .Some(sig_opt) = mcp_opt_outcome_signals_raw(args, "outcome_signals") else {
+      return .Respond { json: rpc_err(id_raw, -32602, "Field `outcome_signals` must be a list of known outcome signals.") }
     }
     let body = "{"
     let first = true
@@ -289,12 +384,14 @@ fn mcp_plan_tool(id_raw: str, params: std.json.Cursor) -> McpAction {
     if vt_opt is .Some(vt) { first = push_raw_field(mut body, mut first, "valid_to", std.json.encode(vt)) }
     if st_opt is .Some(st) { first = push_raw_field(mut body, mut first, "source_type", std.json.encode(st)) }
     if pl_opt is .Some(pl) { first = push_raw_field(mut body, mut first, "payload", pl) }
+    if cues_opt is .Some(cu) { first = push_raw_field(mut body, mut first, "cues", cu) }
+    if sig_opt is .Some(sig) { first = push_raw_field(mut body, mut first, "outcome_signals", sig) }
     body.push("}")
     return .CallTool { id_raw: id_raw.clone(), method: "POST", path: "/v1/memories", body, anonymous: false }
   }
   if name == "memory_read" {
     let .Some(args) = args_opt else { return .Respond { json: rpc_err(id_raw, -32602, "Missing arguments.") } }
-    if !mcp_only_args(args, ["id"]) {
+    if !mcp_only_args(args, ["id", "include_weights"]) {
       return .Respond { json: rpc_err(id_raw, -32602, "Unknown or duplicate argument.") }
     }
     let .Some(mid) = mcp_req_str(args, "id") else {
@@ -302,11 +399,19 @@ fn mcp_plan_tool(id_raw: str, params: std.json.Cursor) -> McpAction {
     }
     let parsed: Option<std.Uuid> = try std.Uuid.parse(mid)
     let .Some(uuid) = parsed else { return .Respond { json: rpc_err(id_raw, -32602, "Field `id` must be a valid UUID.") } }
-    return .CallTool { id_raw: id_raw.clone(), method: "GET", path: "/v1/memories/${uuid.text()}", body: "", anonymous: false }
+    let .Some(iw_opt) = mcp_opt_bool_strict(args, "include_weights") else {
+      return .Respond { json: rpc_err(id_raw, -32602, "Field `include_weights` must be a boolean.") }
+    }
+    let path = if iw_opt == .Some(true) {
+      "/v1/memories/${uuid.text()}?include_weights=true"
+    } else {
+      "/v1/memories/${uuid.text()}"
+    }
+    return .CallTool { id_raw: id_raw.clone(), method: "GET", path, body: "", anonymous: false }
   }
   if name == "memory_edit" {
     let .Some(args) = args_opt else { return .Respond { json: rpc_err(id_raw, -32602, "Missing arguments.") } }
-    if !mcp_only_args(args, ["id", "content", "kind", "channel_id", "subject_ids", "valid_to", "source_type", "payload"]) {
+    if !mcp_only_args(args, ["id", "content", "kind", "channel_id", "subject_ids", "valid_to", "source_type", "payload", "cues"]) {
       return .Respond { json: rpc_err(id_raw, -32602, "Unknown or duplicate argument.") }
     }
     let .Some(mid) = mcp_req_str(args, "id") else {
@@ -317,26 +422,32 @@ fn mcp_plan_tool(id_raw: str, params: std.json.Cursor) -> McpAction {
     let .Some(content_opt) = mcp_opt_str_strict(args, "content") else {
       return .Respond { json: rpc_err(id_raw, -32602, "Field `content` must be a string.") }
     }
+    if content_opt is .Some(c) && !valid_content(c) {
+      return .Respond { json: rpc_err(id_raw, -32602, "Field `content` must be 1 to 20000 characters.") }
+    }
     let .Some(kind_opt) = mcp_opt_str_strict(args, "kind") else {
       return .Respond { json: rpc_err(id_raw, -32602, "Field `kind` must be a string.") }
     }
     if kind_opt is .Some(k) && !store.valid_kind(k) {
       return .Respond { json: rpc_err(id_raw, -32602, "Field `kind` must be fact, episode, intent, skill, trait, narrative or belief.") }
     }
-    let .Some(ch_opt) = mcp_opt_nullable_str_raw(args, "channel_id") else {
-      return .Respond { json: rpc_err(id_raw, -32602, "Field `channel_id` must be a string or null.") }
+    let .Some(ch_opt) = mcp_opt_nullable_uuid_raw(args, "channel_id") else {
+      return .Respond { json: rpc_err(id_raw, -32602, "Field `channel_id` must be a valid UUID or null.") }
     }
-    let .Some(subs_opt) = mcp_opt_str_array_raw(args, "subject_ids") else {
-      return .Respond { json: rpc_err(id_raw, -32602, "Field `subject_ids` must be an array of strings.") }
+    let .Some(subs_opt) = mcp_opt_subjects_raw(args, "subject_ids") else {
+      return .Respond { json: rpc_err(id_raw, -32602, "Field `subject_ids` must be a list of up to 50 UUIDs.") }
     }
-    let .Some(vt_opt) = mcp_opt_nullable_str_raw(args, "valid_to") else {
-      return .Respond { json: rpc_err(id_raw, -32602, "Field `valid_to` must be a string or null.") }
+    let .Some(vt_opt) = mcp_opt_nullable_rfc3339_raw(args, "valid_to") else {
+      return .Respond { json: rpc_err(id_raw, -32602, "Field `valid_to` must be an RFC 3339 timestamp or null.") }
     }
-    let .Some(st_opt) = mcp_opt_str_strict(args, "source_type") else {
-      return .Respond { json: rpc_err(id_raw, -32602, "Field `source_type` must be a string.") }
+    let .Some(st_opt) = mcp_opt_source_type_strict(args, "source_type") else {
+      return .Respond { json: rpc_err(id_raw, -32602, "Field `source_type` must be a valid non-empty string of at most 64 bytes.") }
     }
-    let .Some(pl_opt) = mcp_opt_object_raw(args, "payload") else {
-      return .Respond { json: rpc_err(id_raw, -32602, "Field `payload` must be an object.") }
+    let .Some(pl_opt) = mcp_opt_payload_raw(args, "payload") else {
+      return .Respond { json: rpc_err(id_raw, -32602, "Field `payload` must be an object with no null in it and no integer outside the signed 64-bit range.") }
+    }
+    let .Some(cues_opt) = mcp_opt_cues_raw(args, "cues") else {
+      return .Respond { json: rpc_err(id_raw, -32602, "Field `cues` must be a valid cues object.") }
     }
     let body = "{"
     let first = true
@@ -347,11 +458,95 @@ fn mcp_plan_tool(id_raw: str, params: std.json.Cursor) -> McpAction {
     if vt_opt is .Some(vt) { first = push_raw_field(mut body, mut first, "valid_to", vt) }
     if st_opt is .Some(st) { first = push_raw_field(mut body, mut first, "source_type", std.json.encode(st)) }
     if pl_opt is .Some(pl) { first = push_raw_field(mut body, mut first, "payload", pl) }
+    if cues_opt is .Some(cu) { first = push_raw_field(mut body, mut first, "cues", cu) }
     if first {
       return .Respond { json: rpc_err(id_raw, -32602, "Missing patch field in `memory_edit`.") }
     }
     body.push("}")
     return .CallTool { id_raw: id_raw.clone(), method: "PATCH", path: "/v1/memories/${uuid.text()}", body, anonymous: false }
+  }
+  if name == "memory_supersede" {
+    let .Some(args) = args_opt else { return .Respond { json: rpc_err(id_raw, -32602, "Missing arguments.") } }
+    if !mcp_only_args(args, ["id", "content", "reason", "kind", "channel_id", "subject_ids", "valid_to", "source_type", "payload", "cues", "outcome_signals"]) {
+      return .Respond { json: rpc_err(id_raw, -32602, "Unknown or duplicate argument.") }
+    }
+    let .Some(mid) = mcp_req_str(args, "id") else {
+      return .Respond { json: rpc_err(id_raw, -32602, "Missing required string field `id`.") }
+    }
+    let parsed: Option<std.Uuid> = try std.Uuid.parse(mid)
+    let .Some(uuid) = parsed else { return .Respond { json: rpc_err(id_raw, -32602, "Field `id` must be a valid UUID.") } }
+    let .Some(content) = mcp_req_str(args, "content") else {
+      return .Respond { json: rpc_err(id_raw, -32602, "Missing required string field `content`.") }
+    }
+    if !valid_content(content) {
+      return .Respond { json: rpc_err(id_raw, -32602, "Field `content` must be 1 to 20000 characters.") }
+    }
+    let .Some(reason) = mcp_req_str(args, "reason") else {
+      return .Respond { json: rpc_err(id_raw, -32602, "Missing required string field `reason`.") }
+    }
+    if !store.valid_change_reason(reason) {
+      return .Respond { json: rpc_err(id_raw, -32602, "Field `reason` must be a non-empty string of 1 to 2000 characters.") }
+    }
+    let .Some(kind_opt) = mcp_opt_str_strict(args, "kind") else {
+      return .Respond { json: rpc_err(id_raw, -32602, "Field `kind` must be a string.") }
+    }
+    if kind_opt is .Some(k) && !store.valid_kind(k) {
+      return .Respond { json: rpc_err(id_raw, -32602, "Field `kind` must be fact, episode, intent, skill, trait, narrative or belief.") }
+    }
+    let .Some(ch_opt) = mcp_opt_uuid_strict(args, "channel_id") else {
+      return .Respond { json: rpc_err(id_raw, -32602, "Field `channel_id` must be a valid UUID.") }
+    }
+    let .Some(subs_opt) = mcp_opt_subjects_raw(args, "subject_ids") else {
+      return .Respond { json: rpc_err(id_raw, -32602, "Field `subject_ids` must be a list of up to 50 UUIDs.") }
+    }
+    let .Some(vt_opt) = mcp_opt_rfc3339_strict(args, "valid_to") else {
+      return .Respond { json: rpc_err(id_raw, -32602, "Field `valid_to` must be an RFC 3339 timestamp.") }
+    }
+    let .Some(st_opt) = mcp_opt_source_type_strict(args, "source_type") else {
+      return .Respond { json: rpc_err(id_raw, -32602, "Field `source_type` must be a valid non-empty string of at most 64 bytes.") }
+    }
+    let .Some(pl_opt) = mcp_opt_payload_raw(args, "payload") else {
+      return .Respond { json: rpc_err(id_raw, -32602, "Field `payload` must be an object with no null in it and no integer outside the signed 64-bit range.") }
+    }
+    let .Some(cues_opt) = mcp_opt_cues_raw(args, "cues") else {
+      return .Respond { json: rpc_err(id_raw, -32602, "Field `cues` must be a valid cues object.") }
+    }
+    let .Some(sig_opt) = mcp_opt_outcome_signals_raw(args, "outcome_signals") else {
+      return .Respond { json: rpc_err(id_raw, -32602, "Field `outcome_signals` must be a list of known outcome signals.") }
+    }
+    let body = "{"
+    let first = true
+    first = push_raw_field(mut body, mut first, "content", std.json.encode(content))
+    first = push_raw_field(mut body, mut first, "reason", std.json.encode(reason))
+    if kind_opt is .Some(k) { first = push_raw_field(mut body, mut first, "kind", std.json.encode(k)) }
+    if ch_opt is .Some(ch) { first = push_raw_field(mut body, mut first, "channel_id", std.json.encode(ch)) }
+    if subs_opt is .Some(subs) { first = push_raw_field(mut body, mut first, "subject_ids", subs) }
+    if vt_opt is .Some(vt) { first = push_raw_field(mut body, mut first, "valid_to", std.json.encode(vt)) }
+    if st_opt is .Some(st) { first = push_raw_field(mut body, mut first, "source_type", std.json.encode(st)) }
+    if pl_opt is .Some(pl) { first = push_raw_field(mut body, mut first, "payload", pl) }
+    if cues_opt is .Some(cu) { first = push_raw_field(mut body, mut first, "cues", cu) }
+    if sig_opt is .Some(sig) { first = push_raw_field(mut body, mut first, "outcome_signals", sig) }
+    body.push("}")
+    return .CallTool { id_raw: id_raw.clone(), method: "POST", path: "/v1/memories/${uuid.text()}/supersede", body, anonymous: false }
+  }
+  if name == "memory_use" {
+    let .Some(args) = args_opt else { return .Respond { json: rpc_err(id_raw, -32602, "Missing arguments.") } }
+    if !mcp_only_args(args, ["id", "outcome"]) {
+      return .Respond { json: rpc_err(id_raw, -32602, "Unknown or duplicate argument.") }
+    }
+    let .Some(mid) = mcp_req_str(args, "id") else {
+      return .Respond { json: rpc_err(id_raw, -32602, "Missing required string field `id`.") }
+    }
+    let parsed: Option<std.Uuid> = try std.Uuid.parse(mid)
+    let .Some(uuid) = parsed else { return .Respond { json: rpc_err(id_raw, -32602, "Field `id` must be a valid UUID.") } }
+    let .Some(outcome) = mcp_req_str(args, "outcome") else {
+      return .Respond { json: rpc_err(id_raw, -32602, "Missing required string field `outcome`.") }
+    }
+    if !valid_use_outcome(outcome) {
+      return .Respond { json: rpc_err(id_raw, -32602, "Field `outcome` must be used, confirmed or corrected.") }
+    }
+    let body = "{\"outcome\":${std.json.encode(outcome)}}"
+    return .CallTool { id_raw: id_raw.clone(), method: "POST", path: "/v1/memories/${uuid.text()}/use", body, anonymous: false }
   }
   if name == "memory_pin" {
     let .Some(args) = args_opt else { return .Respond { json: rpc_err(id_raw, -32602, "Missing arguments.") } }
@@ -391,16 +586,24 @@ fn mcp_plan_tool(id_raw: str, params: std.json.Cursor) -> McpAction {
     let kind_filter = ""
     let has_kind = false
     let pinned = false
+    let include_superseded = false
+    let include_weights = false
+    let cue_filters = Vec.new<str>()
     let cursor = ""
     let has_cursor = false
     if args_opt is .Some(args) {
-      if !mcp_only_args(args, ["q", "kind", "pinned", "limit", "cursor"]) {
+      if !mcp_only_args(args, ["q", "kind", "pinned", "cue", "include_superseded", "include_weights", "limit", "cursor"]) {
         return .Respond { json: rpc_err(id_raw, -32602, "Unknown or duplicate argument.") }
       }
       let .Some(l_opt) = mcp_opt_u64_strict(args, "limit") else {
         return .Respond { json: rpc_err(id_raw, -32602, "Field `limit` must be an integer.") }
       }
-      if l_opt is .Some(l) { limit = l }
+      if l_opt is .Some(l) {
+        if l < 1 || l > 500 {
+          return .Respond { json: rpc_err(id_raw, -32602, "Field `limit` must be from 1 to 500.") }
+        }
+        limit = l
+      }
       let .Some(q_opt) = mcp_opt_str_strict(args, "q") else {
         return .Respond { json: rpc_err(id_raw, -32602, "Field `q` must be a string.") }
       }
@@ -419,6 +622,18 @@ fn mcp_plan_tool(id_raw: str, params: std.json.Cursor) -> McpAction {
         return .Respond { json: rpc_err(id_raw, -32602, "Field `pinned` must be a boolean.") }
       }
       if p_opt is .Some(p_val) { pinned = p_val }
+      let .Some(is_opt) = mcp_opt_bool_strict(args, "include_superseded") else {
+        return .Respond { json: rpc_err(id_raw, -32602, "Field `include_superseded` must be a boolean.") }
+      }
+      if is_opt is .Some(is_val) { include_superseded = is_val }
+      let .Some(iw_opt) = mcp_opt_bool_strict(args, "include_weights") else {
+        return .Respond { json: rpc_err(id_raw, -32602, "Field `include_weights` must be a boolean.") }
+      }
+      if iw_opt is .Some(iw_val) { include_weights = iw_val }
+      let .Some(cf) = mcp_opt_cue_filters(args, "cue") else {
+        return .Respond { json: rpc_err(id_raw, -32602, "Field `cue` must be an array of valid cue strings.") }
+      }
+      cue_filters = cf
       let .Some(c_opt) = mcp_opt_str_strict(args, "cursor") else {
         return .Respond { json: rpc_err(id_raw, -32602, "Field `cursor` must be a string.") }
       }
@@ -434,6 +649,12 @@ fn mcp_plan_tool(id_raw: str, params: std.json.Cursor) -> McpAction {
       percent_encode(mut url, kind_filter)
     }
     if pinned { url.push("&pinned=true") }
+    if include_superseded { url.push("&include_superseded=true") }
+    if include_weights { url.push("&include_weights=true") }
+    for cf_item in cue_filters {
+      url.push("&cue=")
+      percent_encode(mut url, cf_item)
+    }
     if has_cursor {
       url.push("&cursor=")
       percent_encode(mut url, cursor)
@@ -442,38 +663,57 @@ fn mcp_plan_tool(id_raw: str, params: std.json.Cursor) -> McpAction {
   }
   if name == "memory_prime" {
     let .Some(args) = args_opt else { return .Respond { json: rpc_err(id_raw, -32602, "Missing arguments.") } }
-    if !mcp_only_args(args, ["text", "standing_budget", "cued_budget", "standing_hash"]) {
+    if !mcp_only_args(args, ["text", "cues", "standing_budget", "cued_budget", "standing_hash"]) {
       return .Respond { json: rpc_err(id_raw, -32602, "Unknown or duplicate argument.") }
     }
     let .Some(text) = mcp_req_str(args, "text") else {
       return .Respond { json: rpc_err(id_raw, -32602, "Missing required string field `text`.") }
     }
+    if !valid_content(text) {
+      return .Respond { json: rpc_err(id_raw, -32602, "Field `text` must be 1 to 20000 characters.") }
+    }
+    let .Some(cues_opt) = mcp_opt_cues_raw(args, "cues") else {
+      return .Respond { json: rpc_err(id_raw, -32602, "Field `cues` must be a valid cues object.") }
+    }
     let .Some(sb) = mcp_opt_u64_strict(args, "standing_budget") else {
       return .Respond { json: rpc_err(id_raw, -32602, "Field `standing_budget` must be an integer.") }
+    }
+    if sb is .Some(sb_val) && sb_val > 20000 {
+      return .Respond { json: rpc_err(id_raw, -32602, "Field `standing_budget` must be from 0 to 20000.") }
     }
     let .Some(cb) = mcp_opt_u64_strict(args, "cued_budget") else {
       return .Respond { json: rpc_err(id_raw, -32602, "Field `cued_budget` must be an integer.") }
     }
+    if cb is .Some(cb_val) && cb_val > 20000 {
+      return .Respond { json: rpc_err(id_raw, -32602, "Field `cued_budget` must be from 0 to 20000.") }
+    }
     let .Some(sh) = mcp_opt_str_strict(args, "standing_hash") else {
       return .Respond { json: rpc_err(id_raw, -32602, "Field `standing_hash` must be a string.") }
     }
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.key("event")
-    w.begin_object()
-    w.field_str("text", text)
-    w.field_str("kind", "message")
-    w.end_object()
-    if sh is .Some(hash) { w.field_str("standing_hash", hash) }
-    if sb is .Some(_) || cb is .Some(_) {
-      w.key("budget")
-      w.begin_object()
-      if sb is .Some(v) { w.field_u64("standing", v) }
-      if cb is .Some(v) { w.field_u64("cued", v) }
-      w.end_object()
+    if sh is .Some(sh_val) && characters(sh_val) > 100 {
+      return .Respond { json: rpc_err(id_raw, -32602, "Field `standing_hash` must be at most 100 characters.") }
     }
-    w.end_object()
-    return .CallTool { id_raw: id_raw.clone(), method: "POST", path: "/v1/prime", body: w.finish(), anonymous: false }
+    let event_body = "{"
+    let ev_first = true
+    ev_first = push_raw_field(mut event_body, mut ev_first, "text", std.json.encode(text))
+    ev_first = push_raw_field(mut event_body, mut ev_first, "kind", "\"message\"")
+    if cues_opt is .Some(cu) { ev_first = push_raw_field(mut event_body, mut ev_first, "cues", cu) }
+    event_body.push("}")
+
+    let body = "{"
+    let first = true
+    first = push_raw_field(mut body, mut first, "event", event_body)
+    if sh is .Some(hash) { first = push_raw_field(mut body, mut first, "standing_hash", std.json.encode(hash)) }
+    if sb is .Some(_) || cb is .Some(_) {
+      let b_obj = "{"
+      let b_first = true
+      if sb is .Some(v) { b_first = push_raw_field(mut b_obj, mut b_first, "standing", "$v") }
+      if cb is .Some(v) { b_first = push_raw_field(mut b_obj, mut b_first, "cued", "$v") }
+      b_obj.push("}")
+      first = push_raw_field(mut body, mut first, "budget", b_obj)
+    }
+    body.push("}")
+    return .CallTool { id_raw: id_raw.clone(), method: "POST", path: "/v1/prime", body, anonymous: false }
   }
   .Respond { json: rpc_err(id_raw, -32601, "Unknown tool: $name") }
 }

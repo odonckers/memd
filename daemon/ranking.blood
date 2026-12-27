@@ -1,5 +1,7 @@
 namespace memd
 
+const RELEVANCE_FLOOR: f64 = 0.35
+
 fn common(term: str) -> bool {
   match term {
     "about" | "above" | "after" | "again" | "against" | "all" | "also" => true,
@@ -31,33 +33,113 @@ fn lexemes(text: str, limit: u64) -> Vec<str> {
 }
 
 @derive(Copy)
+struct SearchOptions {
+  disable_supersession: bool = false,
+  disable_cues: bool = false,
+  disable_floor: bool = false,
+  disable_spaced_use: bool = false,
+  disable_salience: bool = false,
+  include_superseded: bool = false,
+}
+
+fn apply_disable_mechanism(mut opts: SearchOptions, name: str) -> bool {
+  match name {
+    "supersession" => { opts.disable_supersession = true; true },
+    "cues" => { opts.disable_cues = true; true },
+    "floor" => { opts.disable_floor = true; true },
+    "spaced_use" => { opts.disable_spaced_use = true; true },
+    "salience" => { opts.disable_salience = true; true },
+    _ => false,
+  }
+}
+
+fn record_visible_for_options(r: store.Fact, opts: SearchOptions) -> bool {
+  if opts.include_superseded { return true }
+  if opts.disable_supersession {
+    return !r.change_note
+  }
+  r.status != "superseded"
+}
+
+@derive(Copy)
 struct Posting { row: u64, frequency: u64 }
+
 struct Index {
   records: Vec<store.Fact>,
+  all_records: Vec<store.Fact>,
   postings: Map<str, Vec<Posting>>,
+  cue_postings: Map<str, Vec<Posting>>,
   lengths: Vec<u64>,
   total: u64,
 }
 
-fn index_from_cached(move cached: store.CachedIndex) -> Index {
-  let postings = Map.new<str, Vec<Posting>>()
-  for term in cached.postings.keys_view() {
-    let .Some(list) = cached.postings.lookup(term) else { continue }
+fn convert_postings(src: Map<str, Vec<store.Posting>>) -> Map<str, Vec<Posting>> {
+  let out = Map.new<str, Vec<Posting>>()
+  for term in src.keys_view() {
+    let .Some(list) = src.lookup(term) else { continue }
     let converted = Vec.new<Posting>()
     for p in list { converted.push(Posting { row: p.row, frequency: p.frequency }) }
-    postings.insert(term.clone(), move converted)
+    out.insert(term.clone(), move converted)
   }
-  Index { records: cached.records, postings, lengths: cached.lengths, total: cached.total }
+  out
+}
+
+fn index_from_cached(move cached: store.CachedIndex) -> Index {
+  index_from_cached_with_options(move cached, SearchOptions {})
+}
+
+fn index_from_cached_with_options(move cached: store.CachedIndex, opts: SearchOptions) -> Index {
+  let all_kept = true
+  for r in cached.records {
+    if !record_visible_for_options(r, opts) {
+      all_kept = false
+      break
+    }
+  }
+  if all_kept {
+    let postings = convert_postings(cached.postings)
+    let cue_postings = convert_postings(cached.cue_postings)
+    let all_records = cached.records.clone()
+    return Index {
+      records: cached.records,
+      all_records,
+      postings,
+      cue_postings,
+      lengths: cached.lengths,
+      total: cached.total,
+    }
+  }
+  let all_records = cached.records.clone()
+  let kept = Vec.new<store.Fact>()
+  for r in move cached.records {
+    if record_visible_for_options(r, opts) {
+      kept.push(move r)
+    }
+  }
+  let rebuilt = store.build_cached_index("", [], move kept)
+  Index {
+    records: rebuilt.records,
+    all_records,
+    postings: convert_postings(rebuilt.postings),
+    cue_postings: convert_postings(rebuilt.cue_postings),
+    lengths: rebuilt.lengths,
+    total: rebuilt.total,
+  }
 }
 
 fn build_index(move records: Vec<store.Fact>) -> Index {
   let cached = store.build_cached_index("", [], move records)
-  index_from_cached(cached)
+  index_from_cached(move cached)
 }
 
 fn inverse_frequency(rows: u64, hits: u64) -> f64 {
   let idf = (((rows - hits).to_f64() + 0.5) / (hits.to_f64() + 0.5)).ln()
   if idf <= 0.0 { 0.000001 } else { idf }
+}
+
+fn cue_idf(rows: u64, hits: u64) -> f64 {
+  if rows == 0 || hits == 0 || hits > rows { return 0.0 }
+  (((rows - hits).to_f64() + 0.5) / (hits.to_f64() + 0.5) + 1.0).ln()
 }
 
 fn contribution(idf: f64, frequency: f64, length: f64, average: f64) -> f64 {
@@ -66,29 +148,130 @@ fn contribution(idf: f64, frequency: f64, length: f64, average: f64) -> f64 {
   idf * ((frequency * (k + 1.0)) / (frequency + k * (1.0 - b + b * length / average)))
 }
 
+fn add_structured_cue_scores(
+    index: Index,
+    field: str,
+    values: Vec<str>,
+    mut seen_keys: Set<str>,
+    mut cue_scores: Vec<f64>) {
+  let n = index.records.len()
+  for raw in values {
+    let norm = store.normalize_cue_value(raw)
+    if norm.is_empty() { continue }
+    let key = "$field:$norm"
+    if !seen_keys.insert(key.clone()) { continue }
+    let hits = index.cue_postings.lookup(key) ?? Vec.new<Posting>()
+    if !hits.is_empty() {
+      let idf = cue_idf(n, hits.len())
+      for hit in hits {
+        cue_scores[hit.row] = cue_scores[hit.row] + idf
+      }
+    }
+  }
+}
+
 @derive(Copy)
 struct Ranked { row: u64, score: f64 }
 
-fn Index.search(index: Index, query: str, limit: u64) -> Vec<store.Fact> {
+fn Index.search_weighted(
+    index: Index,
+    query: str,
+    limit: u64,
+    cues: store.Cues,
+    any_cues: Vec<str>,
+    active_day: u64,
+    opts: SearchOptions) -> Vec<store.Fact> {
   let n = index.records.len()
-  if index.total == 0 { return [] }
-  let average = index.total.to_f64() / n.to_f64()
-  let scores = Vec.filled<f64>(n, 0.0)
-  let seen = Set.new<str>()
+  if n == 0 { return [] }
+
+  let query_terms = Vec.new<str>()
+  let seen_q = Set.new<str>()
   for term in lexemes(query, limit) {
-    if characters(term) < 3 || common(term) || seen.contains(term) { continue }
-    let _ = seen.insert(term.clone())
-    let hits = index.postings.lookup(term) ?? Vec.new<Posting>()
-    let idf = inverse_frequency(n, hits.len())
-    for hit in hits {
-      let length = index.lengths[hit.row].to_f64()
-      scores[hit.row] = scores[hit.row] + contribution(idf, hit.frequency.to_f64(), length, average)
+    if characters(term) < 3 || common(term) || !seen_q.insert(term.clone()) { continue }
+    query_terms.push(term.clone())
+  }
+  let q_term_count = query_terms.len()
+
+  let lex_scores = Vec.filled<f64>(n, 0.0)
+  let matched_q_terms = Vec.filled<u64>(n, 0)
+  if index.total > 0 && q_term_count > 0 {
+    let average = index.total.to_f64() / n.to_f64()
+    for term in query_terms {
+      let hits = index.postings.lookup(term) ?? Vec.new<Posting>()
+      if !hits.is_empty() {
+        let idf = inverse_frequency(n, hits.len())
+        for hit in hits {
+          let length = index.lengths[hit.row].to_f64()
+          lex_scores[hit.row] = lex_scores[hit.row] + contribution(idf, hit.frequency.to_f64(), length, average)
+          matched_q_terms[hit.row] = matched_q_terms[hit.row] + 1
+        }
+      }
     }
   }
+
+  let cue_scores = Vec.filled<f64>(n, 0.0)
+  let has_explicit_cues = !opts.disable_cues && (!cues.is_empty() || !any_cues.is_empty())
+  if !opts.disable_cues {
+    let seen_cue_keys = Set.new<str>()
+    add_structured_cue_scores(index, "who", cues.who, mut seen_cue_keys, mut cue_scores)
+    add_structured_cue_scores(index, "where", cues.where_at, mut seen_cue_keys, mut cue_scores)
+    add_structured_cue_scores(index, "task", cues.task, mut seen_cue_keys, mut cue_scores)
+    add_structured_cue_scores(index, "entities", cues.entities, mut seen_cue_keys, mut cue_scores)
+    add_structured_cue_scores(index, "topic", cues.topic, mut seen_cue_keys, mut cue_scores)
+    for raw in any_cues {
+      let norm = store.normalize_cue_value(raw)
+      if norm.is_empty() { continue }
+      let key = "any:$norm"
+      if !seen_cue_keys.insert(key.clone()) { continue }
+      let hits = index.cue_postings.lookup(key) ?? Vec.new<Posting>()
+      if !hits.is_empty() {
+        let idf = cue_idf(n, hits.len())
+        for hit in hits {
+          cue_scores[hit.row] = cue_scores[hit.row] + idf
+        }
+      }
+    }
+    if !index.cue_postings.is_empty() && q_term_count > 0 {
+      for term in query_terms {
+        let key = "tok:$term"
+        let hits = index.cue_postings.lookup(key) ?? Vec.new<Posting>()
+        if !hits.is_empty() {
+          let idf = cue_idf(n, hits.len()) * 0.75
+          for hit in hits {
+            cue_scores[hit.row] = cue_scores[hit.row] + idf
+          }
+        }
+      }
+    }
+  }
+
   let ranked = Vec.new<Ranked>()
   for i in 0..n {
-    if scores[i] > 0.0 { ranked.push(Ranked { row: i, score: scores[i] }) }
+    let relevance = lex_scores[i] + cue_scores[i]
+    if relevance <= 0.0 { continue }
+    if !opts.disable_floor && n >= 5 {
+      let full_lex_match = q_term_count >= 1 && matched_q_terms[i] == q_term_count && lex_scores[i] > 0.0
+      if !full_lex_match {
+        if has_explicit_cues && lex_scores[i] == 0.0 && cue_scores[i] < RELEVANCE_FLOOR {
+          continue
+        }
+        if relevance < RELEVANCE_FLOOR {
+          continue
+        }
+        if cue_scores[i] == 0.0 && q_term_count >= 4 && matched_q_terms[i] * 3 < q_term_count &&
+            (lex_scores[i] / q_term_count.to_f64()) < 0.20 {
+          continue
+        }
+      }
+    }
+    let r = effective_retrievability(index.records[i], active_day, opts.disable_spaced_use, opts.disable_salience)
+    let sal = if opts.disable_salience { 0.0 } else { index.records[i].salience }
+    let score = weighted_score(relevance, r, sal)
+    if score > 0.0 {
+      ranked.push(Ranked { row: i, score })
+    }
   }
+
   ranked.sort_by(|a, b| {
     if a.score > b.score { .Less }
     else if a.score < b.score { .Greater }
@@ -99,4 +282,8 @@ fn Index.search(index: Index, query: str, limit: u64) -> Vec<store.Fact> {
   let results = Vec.new<store.Fact>()
   for hit in ranked { results.push(index.records[hit.row].clone()) }
   results
+}
+
+fn Index.search(index: Index, query: str, limit: u64) -> Vec<store.Fact> {
+  index.search_weighted(query, limit, store.Cues {}, [], 0, SearchOptions {})
 }

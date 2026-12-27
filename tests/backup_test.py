@@ -2,6 +2,8 @@
 from contextlib import ExitStack
 import json
 import os
+import resource
+import signal
 import subprocess
 import sys
 
@@ -49,7 +51,26 @@ def start_with_env(stack, root, extra_env):
     raise TimeoutError(sock)
 
 
+def limit_restore():
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (2048, 2048))
+
+
 with ExitStack() as outer:
+    for name in ("clocks.staging", "working-self.staging"):
+        home = make_root(outer)
+        src = home / ".local/state/botd-mem" / name
+        note = src / "minds/scout/note.md"
+        note.parent.mkdir(mode=0o700, parents=True)
+        for directory in (src, src / "minds"):
+            directory.chmod(0o700)
+        content = b"x" * 5000
+        note.write_bytes(content)
+        note.chmod(0o600)
+        result = subprocess.run([SERVER, "restore", str(src)], env={"HOME": str(home)},
+                                preexec_fn=limit_restore, capture_output=True, timeout=5)
+        assert result.returncode == 1 and note.read_bytes() == content
+        assert run_cmd(home, "restore", src).returncode == 0
     source = make_root(outer)
     target = make_root(outer)
     policy(source, AGENT, ["remember", "forget", "prime_with_person", "read"], TOKEN)
@@ -259,9 +280,73 @@ with ExitStack() as outer:
     assert ok_xdg_res.returncode == 0, (ok_xdg_res.returncode, ok_xdg_res.stdout, ok_xdg_res.stderr)
     xdg_dst_fact = xdg_dst / "restored-data/botd-mem/minds" / AGENT / f"{xdg_fact['id']}.md"
     xdg_dst_log = xdg_dst / "restored-state/botd-mem/primings.jsonl"
+    xdg_src_clock = xdg_src / "custom-state/botd-mem/clocks" / f"{AGENT}.json"
+    xdg_dst_clock = xdg_dst / "restored-state/botd-mem/clocks" / f"{AGENT}.json"
     assert xdg_dst_fact.read_bytes() == xdg_src_fact.read_bytes()
     assert xdg_dst_log.read_bytes() == xdg_src_log.read_bytes()
+    assert xdg_dst_clock.read_bytes() == xdg_src_clock.read_bytes()
     assert xdg_dst_fact.stat().st_mode & 0o777 == 0o600
     assert xdg_dst_log.stat().st_mode & 0o777 == 0o600
+    assert xdg_dst_clock.stat().st_mode & 0o777 == 0o600
+    assert xdg_dst_clock.parent.stat().st_mode & 0o777 == 0o700
 
-    print("backup flock rejection, overlap/staging safety, symlink/hardlink refusal, restore preflight, and XDG consistency passed")
+    # Active-day clock round-trips exact active_day across backup/restore (preserving elapsed DSR decay),
+    # rejects symlinks inside clocks/, and stays backwards-compatible with legacy backups lacking clocks/.
+    clk_src = make_root(outer)
+    clk_dst = make_root(outer)
+    all_calls = ["remember", "read", "edit", "list", "prime_with_person"]
+    policy(clk_src, AGENT, all_calls, TOKEN)
+    policy(clk_dst, AGENT, all_calls, TOKEN)
+    with ExitStack() as clk_stack:
+        clk_sock = start(clk_stack, SERVER, clk_src)
+        code, d30 = exchange(None, clk_sock, AGENT, TOKEN, "POST", "/v1/clock/advance", json.dumps({"days": 30}))
+        assert code == 200 and d30 == {"active_day": 30}
+        code, clk_mem = exchange(
+            None,
+            clk_sock,
+            AGENT,
+            TOKEN,
+            "POST",
+            "/v1/memories",
+            json.dumps({"kind": "fact", "content": "clock round-trip fact"}),
+        )
+        assert code == 201
+        clk_mid = clk_mem["id"]
+        code, d70 = exchange(None, clk_sock, AGENT, TOKEN, "POST", "/v1/clock/advance", json.dumps({"days": 40}))
+        assert code == 200 and d70 == {"active_day": 70}
+
+    clk_bak = clk_src / "clock-backup"
+    assert run_cmd(clk_src, "backup", clk_bak).returncode == 0
+    assert (clk_bak / "clocks").stat().st_mode & 0o777 == 0o700
+    assert (clk_bak / "clocks" / f"{AGENT}.json").stat().st_mode & 0o777 == 0o600
+    assert run_cmd(clk_dst, "restore", clk_bak).returncode == 0
+
+    with ExitStack() as cmp_stack:
+        orig_sock = start(cmp_stack, SERVER, clk_src)
+        rest_sock = start(cmp_stack, SERVER, clk_dst)
+        st1, rest_clk = exchange(None, rest_sock, AGENT, TOKEN, "GET", "/v1/clock", "")
+        assert st1 == 200 and rest_clk == {"active_day": 70}
+        st2, rest_rec = exchange(None, rest_sock, AGENT, TOKEN, "GET", f"/v1/memories/{clk_mid}?include_weights=true", "")
+        assert st2 == 200 and rest_rec["last_reviewed_day"] == 30
+        st3, rest_used = exchange(None, rest_sock, AGENT, TOKEN, "POST", f"/v1/memories/{clk_mid}/use", json.dumps({"outcome": "used"}))
+        st4, orig_used = exchange(None, orig_sock, AGENT, TOKEN, "POST", f"/v1/memories/{clk_mid}/use", json.dumps({"outcome": "used"}))
+        assert st3 == 200 and st4 == 200 and rest_used["stability"] == orig_used["stability"]
+
+    # Symlink inside source clocks/ rejected by restore without writing minds/; legacy backup without clocks/ succeeds.
+    legacy_dst = make_root(outer)
+    policy(legacy_dst, AGENT, all_calls, TOKEN)
+    saved_clk_bytes = (clk_bak / "clocks" / f"{AGENT}.json").read_bytes()
+    (clk_bak / "clocks" / f"{AGENT}.json").unlink()
+    (clk_bak / "clocks" / f"{AGENT}.json").symlink_to(keep)
+    assert run_cmd(legacy_dst, "restore", clk_bak).returncode != 0
+    assert not (legacy_dst / ".local/share/botd-mem/minds" / AGENT).exists()
+    (clk_bak / "clocks" / f"{AGENT}.json").unlink()
+    (clk_bak / "clocks").rmdir()
+    assert run_cmd(legacy_dst, "restore", clk_bak).returncode == 0
+    with ExitStack() as leg_stack:
+        leg_sock = start(leg_stack, SERVER, legacy_dst)
+        st_leg, leg_clk = exchange(None, leg_sock, AGENT, TOKEN, "GET", "/v1/clock", "")
+        assert st_leg == 200 and leg_clk == {"active_day": 0}
+        assert len(saved_clk_bytes) > 0
+
+    print("backup flock rejection, overlap/staging safety, symlink/hardlink refusal, clocks round-trip, restore preflight, and XDG consistency passed")
