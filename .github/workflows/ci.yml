@@ -35,7 +35,7 @@ jobs:
           bash tests/verify.sh
 
   blood-macos:
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
