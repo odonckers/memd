@@ -290,7 +290,7 @@ fn run_serve(listen: Option<std.sys.SocketAddr>)
 fn run_backup(dest: str) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio } {
   try {
     let p = resolve_paths()?
-    store.backup(p.minds, p.log, p.clocks, dest)?
+    store.backup(p.minds, p.log, p.clocks, p.working_self, dest)?
     std.sys.Stdio.write_out(std.bytes.of_str("backed up to $dest\n"))?
     0
   } catch {
@@ -301,11 +301,49 @@ fn run_backup(dest: str) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio }
 fn run_restore(src: str) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio } {
   try {
     let p = resolve_paths()?
-    store.restore(p.minds, p.log, p.clocks, src)?
+    store.restore(p.minds, p.log, p.clocks, p.working_self, src)?
     std.sys.Stdio.write_out(std.bytes.of_str("restored from $src\n"))?
     0
   } catch {
     _ => { std.sys.Stdio.eprintln("memd: restore failed"); 1 },
+  }
+}
+
+fn run_dream(args: Vec<str>) -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+  let only_agent: Option<str> = .None
+  if args.len() == 3 && args[1] == "--agent" {
+    if !store.valid_agent(args[2]) {
+      std.sys.Stdio.eprintln("memd: invalid agent name")
+      return 2
+    }
+    only_agent = .Some(args[2].clone())
+  } else if args.len() != 1 {
+    std.sys.Stdio.eprintln("Usage: memd dream [--agent <name>]")
+    return 2
+  }
+  try {
+    let p = resolve_paths()?
+    let db = store.open(p.minds)?
+    defer db.close()
+    let agents: Vec<str> = match only_agent {
+      .Some(a) => [a],
+      .None => db.list_agents()?,
+    }
+    let total_faded: u64 = 0
+    let total_consolidated: u64 = 0
+    let total_protected: u64 = 0
+    for agent in agents {
+      let res = dream_mind(db, p.state_home, agent, DEFAULT_FADE_THRESHOLD, DEFAULT_MIN_CLUSTER_SIZE)?
+      total_faded = total_faded + res.faded_ids.len()
+      total_consolidated = total_consolidated + res.consolidated_ids.len()
+      total_protected = total_protected + res.skipped_protected
+      std.sys.Stdio.write_out(std.bytes.of_str("dreamed $agent: faded=${res.faded_ids.len()} consolidated=${res.consolidated_ids.len()} protected=${res.skipped_protected} active_day=${res.active_day}\n"))?
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str("done: ${agents.len()} minds, $total_faded faded, $total_consolidated consolidated, $total_protected protected\n"))?
+    0
+  } catch {
+    _ => { std.sys.Stdio.eprintln("memd: dream failed"); 1 },
   }
 }
 
@@ -344,13 +382,14 @@ fn run_reindex(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.F
   }
 }
 
-/// Print XDG paths, serve the memory daemon, back up/restore/reindex offline, or run the open MCP bridge.
+/// Print XDG paths, serve the memory daemon, back up/restore/reindex/dream offline, or run the open MCP bridge.
 pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
   let args = std.os.args()
   if args.len() == 1 && args[0] == "paths" { return show_paths() }
   if args.len() == 2 && args[0] == "backup" { return run_backup(args[1]) }
   if args.len() == 2 && args[0] == "restore" { return run_restore(args[1]) }
   if args.len() >= 1 && args[0] == "reindex" { return run_reindex(args) }
+  if args.len() >= 1 && args[0] == "dream" { return run_dream(args) }
   if args.len() >= 1 && args[0] == "mcp" { return run_mcp(args) }
   if args.len() >= 1 && args[0] == "serve" {
     let .Some(listen) = parse_serve_args(args) else {
@@ -361,6 +400,6 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock,
       _ => { std.sys.Stdio.eprintln("memd: check serve arguments, private test home, socket and access policy."); 1 },
     }
   }
-  std.sys.Stdio.eprintln("Usage: memd <paths|serve [--listen <ip:port>]|backup <dest>|restore <src>|reindex [--agent <name>]|mcp [--socket <path>|--endpoint tcp://<ip>:<port>] [--agent <name>]>")
+  std.sys.Stdio.eprintln("Usage: memd <paths|serve [--listen <ip:port>]|backup <dest>|restore <src>|reindex [--agent <name>]|dream [--agent <name>]|mcp [--socket <path>|--endpoint tcp://<ip>:<port>] [--agent <name>]>")
   2
 }

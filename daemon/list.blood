@@ -48,6 +48,7 @@ fn list_facts(db: store.Store, r: Request, state: str, cache_dir: str) -> Reply
   let cursor = "0"
   let pinned = false
   let include_weights = false
+  let explicit_include_faded: Option<bool> = .None
   let opts = SearchOptions {}
   let query_cues = store.Cues {}
   let any_cues = Vec.new<str>()
@@ -71,6 +72,10 @@ fn list_facts(db: store.Store, r: Request, state: str, cache_dir: str) -> Reply
         if value != "true" && value != "false" { return bad("`include_superseded` must be true or false.") }
         opts.include_superseded = value == "true"
       },
+      "include_faded" => {
+        if value != "true" && value != "false" { return bad("`include_faded` must be true or false.") }
+        explicit_include_faded = .Some(value == "true")
+      },
       "cue" => {
         if !parse_cue_query_param(value, mut query_cues, mut any_cues) {
           return bad("`cue` must be a non-empty term or `field:value` where field is who, where, task, entities or topic.")
@@ -80,7 +85,7 @@ fn list_facts(db: store.Store, r: Request, state: str, cache_dir: str) -> Reply
         if value.is_empty() { return bad("`disable` must name a known mechanism.") }
         for part in value.split(",") {
           if !apply_disable_mechanism(mut opts, part) {
-            return bad("`disable` must be supersession, cues, floor, spaced_use or salience.")
+            return bad("`disable` must be supersession, cues, floor, spaced_use, salience, fade, triggers, consolidation or working_self.")
           }
         }
       },
@@ -97,9 +102,14 @@ fn list_facts(db: store.Store, r: Request, state: str, cache_dir: str) -> Reply
     std.Malformed { .. } | std.Overflow { .. } => return bad("`cursor` is not one this server gave."),
   }
   let active_day = store.read_active_day(state, r.agent)?
+  let has_cues = !query_cues.is_empty() || !any_cues.is_empty()
+  let has_q = query is .Some(qt) && !qt.is_empty()
+  opts.include_faded = match explicit_include_faded {
+    .Some(v) => v,
+    .None => has_q || has_cues,
+  }
   let matches = Vec.new<store.Fact>()
   let index = index_from_cached_with_options(db.load_index(r.agent, cache_dir)?, opts)
-  let has_cues = !query_cues.is_empty() || !any_cues.is_empty()
   match query {
     .None => {
       if has_cues {
@@ -129,7 +139,7 @@ fn list_facts(db: store.Store, r: Request, state: str, cache_dir: str) -> Reply
     matches = move selected
   }
   let start = std.num.min(offset, matches.len())
-  let end = std.num.min(start + limit, matches.len())
+  let end = if matches.len() - start <= limit { matches.len() } else { start + limit }
   let next: Option<str> = if end < matches.len() { .Some("$end") } else { .None }
   Reply { status: 200, body: store.encode_page_wire(matches.slice(start, end), next, include_weights) }
 }

@@ -444,3 +444,243 @@ test "open MCP plans memory_supersede, memory_use, cues, and outcome_signals and
   let ok_cur = std.json.Cursor.new(std.bytes.of_str("{\"event\":{\"text\":\"old\"},\"disable_mechanisms\":[\"supersession\"]}"))
   assert (try no_duplicate_keys(ok_cur, 0)).ok() == .Some(true)
 }
+
+test "Phase 3B never-lost rules, deterministic gist, skill demotion, trigger scoring, goal bias, and isolated consolidation" {
+  let stamp = "2026-12-26T00:00:00Z"
+  let id_base = "01938a6e-7c2b-7f3d-9e41-000000000001"
+
+  // 1. Never-lost rules enforced strictly by rule
+  let pinned_fact = store.Fact { id: id_base.clone(), mind: "scout", content: "pinned", recorded_at: stamp.clone(), updated_at: stamp.clone(), kind: "fact", pinned: true }
+  let trait_rec = store.Fact { id: id_base.clone(), mind: "scout", content: "prefers concise diffs", recorded_at: stamp.clone(), updated_at: stamp.clone(), kind: "trait" }
+  let narr_rec = store.Fact { id: id_base.clone(), mind: "scout", content: "migration arc", recorded_at: stamp.clone(), updated_at: stamp.clone(), kind: "narrative" }
+  let open_intent = store.Fact { id: id_base.clone(), mind: "scout", content: "rotate cert", recorded_at: stamp.clone(), updated_at: stamp.clone(), kind: "intent", status: "active" }
+  let sup_intent = store.Fact { id: id_base.clone(), mind: "scout", content: "old rotate cert", recorded_at: stamp.clone(), updated_at: stamp.clone(), kind: "intent", status: "superseded" }
+  let change_note = store.Fact { id: id_base.clone(), mind: "scout", content: "Was: A\nNow: B\nBecause: C", recorded_at: stamp.clone(), updated_at: stamp.clone(), kind: "fact", change_note: true }
+  let plain_fact = store.Fact { id: id_base.clone(), mind: "scout", content: "ephemeral note", recorded_at: stamp.clone(), updated_at: stamp.clone(), kind: "fact" }
+  let episode_rec = store.Fact {
+    id: id_base.clone(), mind: "scout",
+    content: "Upgraded memd to v0.1.0 on prod-nas. Follow-up telemetry looked clean for 48 hours.",
+    recorded_at: stamp.clone(), updated_at: stamp.clone(), kind: "episode",
+    cues: store.Cues { who: ["alice"], where_at: ["prod-nas"], topic: ["upgrade"] },
+  }
+  let skill_rec = store.Fact { id: id_base.clone(), mind: "scout", content: "run backup check", recorded_at: stamp.clone(), updated_at: stamp.clone(), kind: "skill" }
+  let belief_rec = store.Fact { id: id_base.clone(), mind: "scout", content: "canary catches regressions", recorded_at: stamp.clone(), updated_at: stamp.clone(), kind: "belief" }
+
+  assert is_never_lost_from_fade(pinned_fact)
+  assert is_never_lost_from_fade(trait_rec)
+  assert is_never_lost_from_fade(narr_rec)
+  assert is_never_lost_from_fade(open_intent)
+  assert is_never_lost_from_fade(change_note)
+  assert !is_never_lost_from_fade(sup_intent)
+  assert !is_never_lost_from_fade(plain_fact)
+  assert !is_never_lost_from_fade(episode_rec)
+  assert !is_never_lost_from_fade(skill_rec)
+  assert !is_never_lost_from_fade(belief_rec)
+
+  // 2. Deterministic concise make_gist (<= 240 chars, preserves v0.1.0, summarizes episode cues)
+  let ep_gist = make_gist(episode_rec)
+  assert characters(ep_gist) <= 240
+  assert ep_gist.contains("who=alice")
+  assert ep_gist.contains("where=prod-nas")
+  assert ep_gist.contains("v0.1.0 on prod-nas.")
+  assert !ep_gist.contains("Follow-up telemetry")
+
+  let long_uni = store.Fact {
+    id: id_base.clone(), mind: "scout",
+    content: std.text.repeat("日本語テスト", 200),
+    recorded_at: stamp.clone(), updated_at: stamp.clone(), kind: "fact",
+  }
+  let long_gist = make_gist(long_uni)
+  assert characters(long_gist) <= 240 && long_gist.ends_with("...")
+
+  // 3. Skill demotion threshold & outcomes
+  assert !should_demote_skill(0, 0)
+  assert !should_demote_skill(0, 2)
+  assert should_demote_skill(0, 3)
+  assert !should_demote_skill(3, 3)
+  assert should_demote_skill(3, 4)
+  assert !should_demote_skill(10, 5)
+  assert valid_use_outcome("succeeded") && valid_use_outcome("failed")
+  assert update_stability(2.0, 5, "succeeded")? == update_stability(2.0, 5, "used")?
+  assert update_stability(2.0, 5, "failed")? == update_stability(2.0, 5, "corrected")?
+
+  // 4. Trigger scoring matches active intents/skills with triggers and ignores demoted/faded/superseded/other kinds
+  let active_skill = store.Fact {
+    id: id_base.clone(), mind: "scout", content: "Run canary health check before prod deploy.",
+    recorded_at: stamp.clone(), updated_at: stamp.clone(), kind: "skill",
+    trigger: ["prod deploy", "cutover"],
+    cues: store.Cues { where_at: ["prod-nas"] },
+  }
+  let demoted_skill = store.Fact {
+    id: id_base.clone(), mind: "scout", content: "Broken script.",
+    recorded_at: stamp.clone(), updated_at: stamp.clone(), kind: "skill",
+    status: "demoted", trigger: ["prod deploy"],
+  }
+  let faded_skill = store.Fact {
+    id: id_base.clone(), mind: "scout", content: "Old script.",
+    recorded_at: stamp.clone(), updated_at: stamp.clone(), kind: "skill",
+    status: "faded", trigger: ["prod deploy"],
+  }
+  let fact_with_trig = store.Fact {
+    id: id_base.clone(), mind: "scout", content: "Not an intent or skill.",
+    recorded_at: stamp.clone(), updated_at: stamp.clone(), kind: "fact",
+    trigger: ["prod deploy"],
+  }
+  assert trigger_score(active_skill.clone(), "Starting prod deploy sequence", store.Cues {}) > 0.0
+  assert trigger_score(active_skill.clone(), "Starting prod deploy sequence", store.Cues { where_at: ["prod-nas"] }) >
+         trigger_score(active_skill, "Starting prod deploy sequence", store.Cues {})
+  assert trigger_score(demoted_skill, "Starting prod deploy sequence", store.Cues {}) == 0.0
+  assert trigger_score(faded_skill, "Starting prod deploy sequence", store.Cues {}) == 0.0
+  assert trigger_score(fact_with_trig, "Starting prod deploy sequence", store.Cues {}) == 0.0
+
+  // 5. Working-self goal bias bounded [1.0, 1.45] and never lifts 0-relevance lexical queries
+  let goal_hit = store.Fact {
+    id: "00000011-7c2b-7f3d-9e41-2a5b6c7d8e9f", mind: "scout",
+    content: "database failover runbook for postgres migration",
+    recorded_at: stamp.clone(), updated_at: stamp.clone(),
+    cues: store.Cues { entities: ["postgres"], task: ["migration"] },
+  }
+  let goal_miss = store.Fact {
+    id: "00000012-7c2b-7f3d-9e41-2a5b6c7d8e9f", mind: "scout",
+    content: "database failover runbook for redis cache",
+    recorded_at: stamp.clone(), updated_at: stamp.clone(),
+  }
+  assert goal_bias_multiplier(goal_hit.clone(), []) == 1.0
+  assert goal_bias_multiplier(goal_miss.clone(), ["postgres schema migration"]) == 1.0
+  let boost = goal_bias_multiplier(goal_hit.clone(), ["postgres schema migration"])
+  assert boost > 1.0 && boost <= 1.45
+  let full_boost = goal_bias_multiplier(goal_hit.clone(), ["postgres database migration"])
+  assert full_boost > boost && full_boost <= 1.45
+
+  let g_idx = build_index([goal_miss, goal_hit])
+  let biased_hits = g_idx.search_weighted_with_goals("database failover", 100, store.Cues {}, [], 0, SearchOptions {}, ["postgres migration"])
+  assert biased_hits.len() == 2 && biased_hits[0].id == "00000011-7c2b-7f3d-9e41-2a5b6c7d8e9f"
+  let zero_rel = g_idx.search_weighted_with_goals("sourdough", 100, store.Cues {}, [], 0, SearchOptions {}, ["postgres migration"])
+  assert zero_rel.is_empty()
+
+  // 6. Per-mind, per-audience consolidation lineage, belief vs narrative, idempotence, and zero cross-leaks
+  let e1 = "01938a6e-7c2b-7f3d-9e41-000000000201"
+  let e2 = "01938a6e-7c2b-7f3d-9e41-000000000202"
+  let e3 = "01938a6e-7c2b-7f3d-9e41-000000000203"
+  let e4 = "01938a6e-7c2b-7f3d-9e41-000000000204"
+  let e5 = "01938a6e-7c2b-7f3d-9e41-000000000205"
+  let e_aud_b = "01938a6e-7c2b-7f3d-9e41-000000000206"
+  let e_other_mind = "01938a6e-7c2b-7f3d-9e41-000000000207"
+
+  let corpus: Vec<store.Fact> = [
+    // 3 episodes in mind "scout", audience "aud-a" -> should consolidate into 1 narrative
+    store.Fact { id: e3.clone(), mind: "scout", content: "Canary rollout completed cleanly.", recorded_at: "2026-12-26T03:00:00Z", updated_at: stamp.clone(), kind: "episode", cues: store.Cues { topic: ["rollout"], where_at: ["nas-1"] }, audience_id: .Some("aud-a") },
+    store.Fact { id: e1.clone(), mind: "scout", content: "Prepared rollout manifest.", recorded_at: "2026-12-26T01:00:00Z", updated_at: stamp.clone(), kind: "episode", cues: store.Cues { topic: ["rollout"] }, audience_id: .Some("aud-a") },
+    store.Fact { id: e2.clone(), mind: "scout", content: "Verified backup before rollout.", recorded_at: "2026-12-26T02:00:00Z", updated_at: stamp.clone(), kind: "episode", status: "faded", cues: store.Cues { topic: ["rollout"], who: ["alice"] }, audience_id: .Some("aud-a") },
+    // 2 episodes in mind "scout", audience .None -> should consolidate into 1 belief
+    store.Fact { id: e4.clone(), mind: "scout", content: "TLS renewal succeeded on staging.", recorded_at: "2026-12-26T04:00:00Z", updated_at: stamp.clone(), kind: "episode", cues: store.Cues { task: ["tls"] } },
+    store.Fact { id: e5.clone(), mind: "scout", content: "TLS renewal succeeded on dr.", recorded_at: "2026-12-26T05:00:00Z", updated_at: stamp.clone(), kind: "episode", cues: store.Cues { task: ["tls"] } },
+    // 1 episode in mind "scout", audience "aud-b" sharing topic "rollout" -> MUST NOT blend into "aud-a"!
+    store.Fact { id: e_aud_b.clone(), mind: "scout", content: "Secret aud-b rollout note.", recorded_at: "2026-12-26T06:00:00Z", updated_at: stamp.clone(), kind: "episode", cues: store.Cues { topic: ["rollout"] }, audience_id: .Some("aud-b") },
+    // 1 episode in mind "pip", audience "aud-a" sharing topic "rollout" -> MUST NOT blend into "scout"!
+    store.Fact { id: e_other_mind.clone(), mind: "pip", content: "Other mind rollout note.", recorded_at: "2026-12-26T07:00:00Z", updated_at: stamp.clone(), kind: "episode", cues: store.Cues { topic: ["rollout"] }, audience_id: .Some("aud-a") },
+  ]
+  let plans = plan_consolidations(corpus.clone(), 2)
+  assert plans.len() == 2
+  // None audience bucket sorts before Some("aud-a")
+  assert plans[0].mind == "scout" && plans[0].audience_id.is_none() && plans[0].kind == "belief"
+  assert plans[0].derived_from == [e4.clone(), e5.clone()]
+  assert plans[1].mind == "scout" && plans[1].audience_id == .Some("aud-a") && plans[1].kind == "narrative"
+  assert plans[1].derived_from == [e1.clone(), e2.clone(), e3.clone()]
+  assert !plans[1].content.contains("Secret aud-b")
+  assert !plans[1].content.contains("Other mind")
+
+  // Idempotence: once consolidated records exist in corpus, re-planning returns empty
+  let after_corpus = corpus.clone()
+  for p in move plans {
+    after_corpus.push(store.Fact {
+      id: "01938a6e-7c2b-7f3d-9e41-000000000299", mind: p.mind, content: p.content,
+      recorded_at: stamp.clone(), updated_at: stamp.clone(), kind: p.kind,
+      source_type: "consolidated", cues: p.cues, derived_from: p.derived_from, audience_id: p.audience_id,
+    })
+  }
+  assert plan_consolidations(after_corpus, 2).is_empty()
+
+  // 7. New mechanism names & visibility options
+  for mname in ["fade", "triggers", "consolidation", "working_self"] {
+    assert valid_mechanism_name(mname)
+  }
+  let faded_rec = store.Fact { id: id_base.clone(), mind: "scout", content: "faded", recorded_at: stamp.clone(), updated_at: stamp.clone(), status: "faded" }
+  let cons_rec = store.Fact { id: id_base.clone(), mind: "scout", content: "cons", recorded_at: stamp.clone(), updated_at: stamp.clone(), source_type: "consolidated" }
+  assert !record_visible_for_options(faded_rec.clone(), SearchOptions {})
+  assert record_visible_for_options(faded_rec.clone(), SearchOptions { include_faded: true })
+  assert record_visible_for_options(faded_rec, SearchOptions { disable_fade: true })
+  assert record_visible_for_options(cons_rec.clone(), SearchOptions {})
+  assert !record_visible_for_options(cons_rec, SearchOptions { disable_consolidation: true })
+}
+
+test "open MCP plans memory_triggers, memory_dream, memory_working_self, and Phase 3B fields with strict -32602 validation" {
+  let mid = "01938a6e-7c2b-7f3d-9e41-2a5b6c7d8e9f"
+  let tools = mcp_route_line("{\"jsonrpc\":\"2.0\",\"id\":\"t4\",\"method\":\"tools/list\"}")
+  assert tools is .Respond { json } &&
+    json.contains("\"memory_triggers\"") &&
+    json.contains("\"memory_dream\"") &&
+    json.contains("\"memory_working_self\"") &&
+    json.contains("\"derived_from\"") &&
+    json.contains("\"audience_id\"") &&
+    json.contains("\"succeeded\"") &&
+    json.contains("\"failed\"")
+
+  let trig_call = mcp_route_line("{\"jsonrpc\":\"2.0\",\"id\":40,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_triggers\",\"arguments\":{\"situation\":\"deploying to prod\",\"cues\":{\"where\":[\"prod-nas\"]},\"limit\":5}}}")
+  assert trig_call is .CallTool { method, path, body, anonymous, .. } &&
+    method == "POST" && path == "/v1/triggers" && !anonymous &&
+    body.contains("\"situation\":\"deploying to prod\"") && body.contains("\"limit\":5")
+
+  let dream_default = mcp_route_line("{\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_dream\"}}")
+  assert dream_default is .CallTool { method, path, body, anonymous, .. } &&
+    method == "POST" && path == "/v1/dream" && body == "{}" && !anonymous
+
+  let dream_custom = mcp_route_line("{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_dream\",\"arguments\":{\"fade_threshold\":0.4,\"min_cluster_size\":3}}}")
+  assert dream_custom is .CallTool { method, path, body, .. } &&
+    method == "POST" && path == "/v1/dream" &&
+    body.contains("\"fade_threshold\":0.4") && body.contains("\"min_cluster_size\":3")
+
+  let ws_read = mcp_route_line("{\"jsonrpc\":\"2.0\",\"id\":43,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_working_self\",\"arguments\":{}}}")
+  assert ws_read is .CallTool { method, path, body, .. } &&
+    method == "GET" && path == "/v1/working-self" && body == ""
+
+  let ws_write = mcp_route_line("{\"jsonrpc\":\"2.0\",\"id\":44,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_working_self\",\"arguments\":{\"goals\":[\"finish phase 3b\"]}}}")
+  assert ws_write is .CallTool { method, path, body, .. } &&
+    method == "POST" && path == "/v1/working-self" && body == "{\"goals\":[\"finish phase 3b\"]}"
+
+  let rem_3b = mcp_route_line("{\"jsonrpc\":\"2.0\",\"id\":45,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_remember\",\"arguments\":{\"content\":\"grounded narrative\",\"kind\":\"narrative\",\"trigger\":[\"on cutover\"],\"derived_from\":[\"$mid\"],\"audience_id\":\"team-a\"}}}")
+  assert rem_3b is .CallTool { method, path, body, .. } &&
+    method == "POST" && path == "/v1/memories" &&
+    body.contains("\"trigger\":[\"on cutover\"]") &&
+    body.contains("\"derived_from\":[\"$mid\"]") &&
+    body.contains("\"audience_id\":\"team-a\"")
+
+  let prime_goals = mcp_route_line("{\"jsonrpc\":\"2.0\",\"id\":46,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_prime\",\"arguments\":{\"text\":\"standup\",\"goals\":[\"ship dream pass\"]}}}")
+  assert prime_goals is .CallTool { method, path, body, .. } &&
+    method == "POST" && path == "/v1/prime" && body.contains("\"goals\":[\"ship dream pass\"]")
+
+  let use_skill = mcp_route_line("{\"jsonrpc\":\"2.0\",\"id\":47,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_use\",\"arguments\":{\"id\":\"$mid\",\"outcome\":\"failed\"}}}")
+  assert use_skill is .CallTool { method, path, body, .. } &&
+    method == "POST" && path == "/v1/memories/$mid/use" && body == "{\"outcome\":\"failed\"}"
+
+  let bad_p3b_mcp: Vec<str> = [
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_triggers\",\"arguments\":{}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_triggers\",\"arguments\":{\"situation\":\"\",\"limit\":5}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_triggers\",\"arguments\":{\"situation\":\"ok\",\"limit\":0}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_triggers\",\"arguments\":{\"situation\":\"ok\",\"limit\":51}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_dream\",\"arguments\":{\"fade_threshold\":0.0}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_dream\",\"arguments\":{\"fade_threshold\":1.0}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_dream\",\"arguments\":{\"min_cluster_size\":1}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_dream\",\"arguments\":{\"min_cluster_size\":21}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_working_self\",\"arguments\":{\"goals\":[\"\"]}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_working_self\",\"arguments\":{\"goals\":123}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_remember\",\"arguments\":{\"content\":\"x\",\"derived_from\":[\"bad-uuid\"]}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_remember\",\"arguments\":{\"content\":\"x\",\"trigger\":[\"\"]}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_remember\",\"arguments\":{\"content\":\"x\",\"audience_id\":\"\"}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_prime\",\"arguments\":{\"text\":\"x\",\"goals\":[\"\"]}}}",
+  ]
+  for raw in bad_p3b_mcp {
+    let act = mcp_route_line(raw)
+    assert act is .Respond { json } && json.contains("-32602")
+  }
+}

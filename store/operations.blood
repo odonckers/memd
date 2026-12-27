@@ -24,6 +24,10 @@ pub fn valid_source_type(text: str) -> bool {
 @derive(Copy)
 pub struct AlreadySuperseded {}
 
+/// Target skill record is already marked `status = "demoted"`.
+@derive(Copy)
+pub struct AlreadyDemoted {}
+
 pub struct NewRecord {
   content: str,
   kind: str = "fact",
@@ -36,6 +40,9 @@ pub struct NewRecord {
   stability: f64 = 1.0,
   last_reviewed_day: u64 = 0,
   cues: Cues = Cues {},
+  trigger: Vec<str> = [],
+  derived_from: Vec<str> = [],
+  audience_id: Option<str> = .None,
 }
 
 pub struct RecordPatch {
@@ -47,6 +54,8 @@ pub struct RecordPatch {
   source_type: Option<str> = .None,
   payload: Option<Map<str, std.json.Value>> = .None,
   cues: Option<Cues> = .None,
+  trigger: Option<Vec<str>> = .None,
+  audience_id: std.FieldPatch<str> = .Unchanged,
 }
 
 pub struct SupersedeInput {
@@ -62,6 +71,8 @@ pub struct SupersedeInput {
   valid_to: Option<str> = .None,
   source_type: str = "inferred",
   payload: Map<str, std.json.Value> = Map.new(),
+  trigger: Vec<str> = [],
+  audience_id: Option<str> = .None,
 }
 
 pub struct SupersedeResult {
@@ -127,10 +138,13 @@ pub fn Store.remember_record(db: Store, agent: str, move rec: NewRecord) -> str
   if !valid_source_type(rec.source_type) { fail Invalid {} }
   if !valid_payload_map(rec.payload) { fail Invalid {} }
   if !valid_cues(rec.cues) { fail Invalid {} }
+  if !valid_trigger_list(rec.trigger) { fail Invalid {} }
+  if rec.audience_id is .Some(aud) && !valid_audience_id(aud) { fail Invalid {} }
   if !std.f64.is_finite(rec.salience) || rec.salience < 0.0 || rec.salience > 1.0 { fail Invalid {} }
   if !std.f64.is_finite(rec.stability) || rec.stability <= 0.0 || rec.stability > MAX_STABILITY { fail Invalid {} }
   let channel_id = normalize_uuid_opt(rec.channel_id)?
   let subject_ids = normalize_subjects(rec.subject_ids)?
+  let derived_from = normalize_subjects(rec.derived_from)?
   let valid_to = normalize_valid_to(rec.valid_to)?
   let dir = db.mind(agent)?
   let _ = mutation_entries(dir)?
@@ -144,6 +158,7 @@ pub fn Store.remember_record(db: Store, agent: str, move rec: NewRecord) -> str
     source_type: rec.source_type, written_by: "agent", payload: rec.payload,
     status: "active", salience: rec.salience, stability: rec.stability,
     last_reviewed_day: rec.last_reviewed_day, use_count: 0, cues: rec.cues,
+    trigger: rec.trigger, derived_from, audience_id: rec.audience_id,
   }
   let rendered = render_fact(fact, stamp, fact.content, false, true)?
   save_verified(dir, id, agent, stamp, rendered)?
@@ -194,6 +209,19 @@ pub fn Store.read_for_active_mutation(db: Store, agent: str, id: str) -> Fact
   row.fact
 }
 
+/// Inspect a record before spaced use, failing on superseded or demoted records.
+pub fn Store.read_for_use(db: Store, agent: str, id: str) -> Fact
+    needs { std.os.Libc } fails { Invalid, Missing, Conflict, AlreadySuperseded, AlreadyDemoted, std.os.Errno } {
+  validate(id)?
+  let dir = db.mind(agent)?
+  if duplicate_id(dir, agent, id)? { fail Conflict {} }
+  if !present("$dir/$id.md")? { fail Missing {} }
+  let .Some(row) = load(dir, agent, id)? else { fail Invalid {} }
+  if row.fact.status == "superseded" { fail AlreadySuperseded {} }
+  if row.fact.status == "demoted" { fail AlreadyDemoted {} }
+  row.fact
+}
+
 /// Supersede an active record with a replacement record and a non-fading "Was / Now / Because" change note.
 pub fn Store.supersede(db: Store, agent: str, id: str, move input: SupersedeInput) -> SupersedeResult
     needs { std.os.Libc, std.sys.Clock, std.sys.Random }
@@ -204,6 +232,8 @@ pub fn Store.supersede(db: Store, agent: str, id: str, move input: SupersedeInpu
   if !valid_source_type(input.source_type) { fail Invalid {} }
   if !valid_payload_map(input.payload) { fail Invalid {} }
   if !valid_cues(input.cues) { fail Invalid {} }
+  if !valid_trigger_list(input.trigger) { fail Invalid {} }
+  if input.audience_id is .Some(aud) && !valid_audience_id(aud) { fail Invalid {} }
   if !std.f64.is_finite(input.salience) || input.salience < 0.0 || input.salience > 1.0 { fail Invalid {} }
   if !std.f64.is_finite(input.stability) || input.stability <= 0.0 || input.stability > MAX_STABILITY { fail Invalid {} }
   let dir = db.mind(agent)?
@@ -213,6 +243,7 @@ pub fn Store.supersede(db: Store, agent: str, id: str, move input: SupersedeInpu
   let .Some(old_row) = load(dir, agent, id)? else { fail Invalid {} }
   if old_row.fact.status == "superseded" { fail AlreadySuperseded {} }
   let kind = input.kind ?? old_row.fact.kind.clone()
+  let audience = if input.audience_id.is_some() { input.audience_id } else { old_row.fact.audience_id.clone() }
   if !valid_kind(kind) { fail Invalid {} }
   let channel_id = normalize_uuid_opt(input.channel_id)?
   let subject_ids = normalize_subjects(input.subject_ids)?
@@ -234,7 +265,8 @@ pub fn Store.supersede(db: Store, agent: str, id: str, move input: SupersedeInpu
     last_reviewed_day: input.active_day, use_count: 0,
     cues: input.cues.clone(), supersedes: .Some(id.clone()),
     superseded_by: .None, change_reason: .Some(input.reason.clone()),
-    change_note: false,
+    change_note: false, trigger: input.trigger,
+    audience_id: audience.clone(),
   }
   let note_content = "Was: ${old_row.fact.content}\nNow: ${input.content}\nBecause: ${input.reason}"
   let merged_cues = merge_cues(old_row.fact.cues, input.cues)
@@ -247,7 +279,7 @@ pub fn Store.supersede(db: Store, agent: str, id: str, move input: SupersedeInpu
     last_reviewed_day: input.active_day, use_count: 0,
     cues: merged_cues, supersedes: .Some(id.clone()),
     superseded_by: .None, change_reason: .Some(input.reason.clone()),
-    change_note: true,
+    change_note: true, audience_id: audience,
   }
   let old_updated = old_row.fact.clone()
   old_updated.status = "superseded"
@@ -311,9 +343,17 @@ pub fn Store.supersede(db: Store, agent: str, id: str, move input: SupersedeInpu
   }
 }
 
-/// Update stability, last_reviewed_day, and use_count on an active record after spaced use.
-pub fn Store.record_use(db: Store, agent: str, id: str, next_stability: f64, active_day: u64) -> Fact
-    needs { std.os.Libc } fails { Invalid, Missing, Conflict, AlreadySuperseded, std.os.Errno } {
+/// Update stability, last_reviewed_day, use_count, and optional skill counters/demotion on a non-superseded, non-demoted record.
+pub fn Store.record_use_with_skill(
+    db: Store,
+    agent: str,
+    id: str,
+    next_stability: f64,
+    active_day: u64,
+    inc_success: bool,
+    inc_failure: bool,
+    demote: bool) -> Fact
+    needs { std.os.Libc } fails { Invalid, Missing, Conflict, AlreadySuperseded, AlreadyDemoted, std.os.Errno } {
   validate(id)?
   if !std.f64.is_finite(next_stability) || next_stability <= 0.0 || next_stability > MAX_STABILITY {
     fail Invalid {}
@@ -323,16 +363,69 @@ pub fn Store.record_use(db: Store, agent: str, id: str, next_stability: f64, act
   if !present("$dir/$id.md")? { fail Missing {} }
   let .Some(row) = load(dir, agent, id)? else { fail Invalid {} }
   if row.fact.status == "superseded" { fail AlreadySuperseded {} }
+  if row.fact.status == "demoted" { fail AlreadyDemoted {} }
   let updated = row.fact.clone()
   updated.stability = next_stability
   updated.last_reviewed_day = active_day
   if updated.use_count < MAX_U64 {
     updated.use_count = updated.use_count + 1
   }
+  if inc_success && updated.success_count < MAX_U64 {
+    updated.success_count = updated.success_count + 1
+  }
+  if inc_failure && updated.failure_count < MAX_U64 {
+    updated.failure_count = updated.failure_count + 1
+  }
+  if demote {
+    updated.status = "demoted"
+  }
   let rendered = render_fact_with_stamps(updated, row.stamp, row.valid_to_stamp, updated.content, updated.pinned, row.explicit_pin)?
   save_verified(dir, id, agent, row.fact.updated_at, rendered)?
   let .Some(saved) = load(dir, agent, id)? else { fail Invalid {} }
   saved.fact
+}
+
+/// Fade an active record to a concise gist while preserving its file, raw body, and all index metadata intact.
+pub fn Store.fade_record(db: Store, agent: str, id: str, gist: str) -> Fact
+    needs { std.os.Libc } fails { Invalid, Missing, Conflict, std.os.Errno } {
+  validate(id)?
+  if !valid_gist(gist) { fail Invalid {} }
+  let dir = db.mind(agent)?
+  if duplicate_id(dir, agent, id)? { fail Conflict {} }
+  if !present("$dir/$id.md")? { fail Missing {} }
+  let .Some(row) = load(dir, agent, id)? else { fail Invalid {} }
+  if row.fact.status != "active" { fail Invalid {} }
+  let updated = row.fact.clone()
+  updated.status = "faded"
+  updated.gist = .Some(gist.clone())
+  let rendered = render_fact_with_stamps(updated, row.stamp, row.valid_to_stamp, updated.content, updated.pinned, row.explicit_pin)?
+  save_verified(dir, id, agent, row.fact.updated_at, rendered)?
+  let .Some(saved) = load(dir, agent, id)? else { fail Invalid {} }
+  saved.fact
+}
+
+/// Losslessly scan and validate all active-directory Markdown records for a mind before batch consolidation/fading.
+pub fn Store.list_strict(db: Store, agent: str) -> Vec<Fact>
+    needs { std.os.Libc } fails { Invalid, Conflict, std.os.Errno } {
+  let dir = db.mind(agent)?
+  let stored = Vec.new<StoredFact>()
+  let seen_ids = Set.new<str>()
+  for entry in mutation_entries(dir)? {
+    if entry.name.starts_with(".") || !std.text.lower(entry.name).ends_with(".md") { continue }
+    let id = entry.name[0..entry.name.len() - 3].clone()
+    if entry.name != "$id.md" { fail Invalid {} }
+    let .Some(row) = load(dir, agent, id)? else { fail Invalid {} }
+    if !seen_ids.insert(row.fact.id.clone()) { fail Conflict {} }
+    stored.push(move row)
+  }
+  stored.sort_by(|a, b| {
+    if a.recorded.ns > b.recorded.ns { .Less }
+    else if a.recorded.ns < b.recorded.ns { .Greater }
+    else { std.text.cmp(b.fact.id, a.fact.id) }
+  })
+  let records = Vec.new<Fact>()
+  for entry in move stored { records.push(move entry.fact) }
+  records
 }
 
 enum Change { Patch { patch: RecordPatch }, Pin { value: bool }, Forget }
@@ -357,11 +450,19 @@ fn Store.change(db: Store, agent: str, id: str, change: Change) -> Fact
     },
     .Pin { value } => {
       if value == row.fact.pinned { return row.fact }
+      if value && row.fact.status == "faded" {
+        row.fact.status = "active"
+        row.fact.gist = .None
+      }
       let rendered = row.render(row.fact.content, value)
       save_verified(dir, id, agent, row.fact.updated_at, rendered)?
     },
     .Patch { patch } => {
       let updated = row.fact.clone()
+      if updated.status == "faded" {
+        updated.status = "active"
+        updated.gist = .None
+      }
       if patch.content is .Some(c) {
         if !valid_content(c) { fail Invalid {} }
         updated.content = c.clone()
@@ -399,6 +500,18 @@ fn Store.change(db: Store, agent: str, id: str, change: Change) -> Fact
       if patch.cues is .Some(cu) {
         if !valid_cues(cu) { fail Invalid {} }
         updated.cues = cu.clone()
+      }
+      if patch.trigger is .Some(tr) {
+        if !valid_trigger_list(tr) { fail Invalid {} }
+        updated.trigger = tr.clone()
+      }
+      match patch.audience_id {
+        .Unchanged => {},
+        .Clear => { updated.audience_id = .None },
+        .Set { value } => {
+          if !valid_audience_id(value) { fail Invalid {} }
+          updated.audience_id = .Some(value.clone())
+        },
       }
       let rendered = render_fact_with_stamps(updated, row.stamp, next_valid_to_stamp, updated.content, updated.pinned, row.explicit_pin)?
       save_verified(dir, id, agent, row.fact.updated_at, rendered)?
@@ -466,6 +579,9 @@ pub fn import_id(agent: str, path: str) -> str fails { std.Malformed } {
 }
 
 struct Incoming {
+  kind: str,
+  audience_id: Option<str> = .None,
+  derived_from: Vec<str> = [],
   doc_idx: u64 = 0,
   path: str = "",
   id: str,
@@ -491,6 +607,7 @@ fn parse_incoming(doc: ExportDoc, doc_idx: u64, agent: str, now: str) -> Incomin
       let content = doc.content[prefix.len()..end].clone()
       let text = note_markdown_kind(k, id, now, content, false, false)
       return Incoming {
+        kind: k.clone(),
         doc_idx,
         path: doc.path.clone(),
         id: id.clone(),
@@ -502,6 +619,9 @@ fn parse_incoming(doc: ExportDoc, doc_idx: u64, agent: str, now: str) -> Incomin
   }
   let row = declared_fact(doc.content, agent)?
   Incoming {
+    kind: row.fact.kind.clone(),
+    audience_id: row.fact.audience_id.clone(),
+    derived_from: row.fact.derived_from.clone(),
     doc_idx,
     path: doc.path.clone(),
     id: row.fact.id.clone(),
@@ -573,12 +693,16 @@ pub fn Store.import_mind(db: Store, agent: str, docs: Vec<ExportDoc>) -> ImportR
 
   // Verify the entire active set before using a UUID as a destination.
   let unchanged = Set.new<str>()
+  let episodes = Map.new<str, Option<str>>()
   if !accepted.is_empty() {
     for entry in mutation_entries(dir)? {
       if entry.name.starts_with(".") || !std.text.lower(entry.name).ends_with(".md") { continue }
       let id = entry.name[0..entry.name.len()-3].clone()
       if entry.name != "$id.md" { fail Invalid {} }
       let .Some(existing) = load(dir, agent, id)? else { fail Invalid {} }
+      if existing.fact.kind == "episode" && !positions.contains(id) {
+        episodes.insert(id.clone(), existing.fact.audience_id.clone())
+      }
       let .Some(i) = positions.lookup(id) else { continue }
       if existing.fact.status == "superseded" &&
           (accepted[i].status != "superseded" || accepted[i].superseded_by != existing.fact.superseded_by) {
@@ -595,6 +719,20 @@ pub fn Store.import_mind(db: Store, agent: str, docs: Vec<ExportDoc>) -> ImportR
       }
       if accepted[i].text == existing.render(existing.fact.content, existing.fact.pinned) {
         let _ = unchanged.insert(id.clone())
+      }
+    }
+  }
+  for row in accepted {
+    if row.kind == "episode" && row.refusal.is_none() && row.derived_from.is_empty() {
+      episodes.insert(row.id.clone(), row.audience_id.clone())
+    }
+  }
+  for i in 0..accepted.len() {
+    if accepted[i].refusal.is_some() { continue }
+    for source in accepted[i].derived_from {
+      if episodes.lookup(source) != .Some(accepted[i].audience_id.clone()) {
+        accepted[i].refusal = .Some("Missing source episode in this audience.")
+        break
       }
     }
   }

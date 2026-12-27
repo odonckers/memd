@@ -50,7 +50,8 @@ for script in \
   kinds_test.py \
   index_cache_test.py \
   tcp_test.py \
-  memory_model_test.py
+  memory_model_test.py \
+  dream_and_mechanisms_test.py
 do
   echo "==> tests/$script"
   python3 -B "tests/$script" "$work/memd"

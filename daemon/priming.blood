@@ -20,6 +20,11 @@ struct Context { cued: str, recent: str = "", standing: str = "" }
 @derive(std.Json, Copy)
 struct Omitted { standing: u64 = 0, cued: u64, recent: u64 = 0 }
 
+struct PrimeCandidate { fact: store.Fact, why: str }
+
+@derive(Copy)
+struct ScoredTriggerRow { row: u64, trig: f64, rank: f64 }
+
 fn reference(records: Vec<store.Fact>, id: str) -> str {
   let hex = id.replace("-", "")
   let n: u64 = 8
@@ -49,12 +54,14 @@ fn xml_attr(text: str) -> str {
 
 struct Filled { layer: Layer, left: u64 }
 
-fn fit(records: Vec<store.Fact>, candidates: Vec<store.Fact>, name: str, why: str, budget: u64, now_ns: i64) -> Filled {
+fn fit_candidates(records: Vec<store.Fact>, candidates: Vec<PrimeCandidate>, name: str, budget: u64, now_ns: i64) -> Filled {
   let items = Vec.new<Item>()
   let blocks = Vec.new<str>()
   let left: u64 = 0
   let used: u64 = 0
-  for m in candidates {
+  for cand in candidates {
+    let m = cand.fact
+    let why = cand.why
     let tag = reference(records, m.id)
     let escaped = m.content.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     let day = m.recorded_at[0..10].clone()
@@ -87,6 +94,14 @@ fn fit(records: Vec<store.Fact>, candidates: Vec<store.Fact>, name: str, why: st
   Filled { layer: Layer { text, items }, left }
 }
 
+fn fit(records: Vec<store.Fact>, candidates: Vec<store.Fact>, name: str, why: str, budget: u64, now_ns: i64) -> Filled {
+  let wrapped = Vec.new<PrimeCandidate>()
+  for m in candidates {
+    wrapped.push(PrimeCandidate { fact: m.clone(), why: why.clone() })
+  }
+  fit_candidates(records, wrapped, name, budget, now_ns)
+}
+
 @derive(std.Json)
 struct Standing { hash: str, unchanged: bool, text: str, items: Vec<Item> }
 
@@ -100,6 +115,7 @@ fn prime(
     index: Index,
     query: str,
     cues: store.Cues,
+    goals: Vec<str>,
     active_day: u64,
     opts: SearchOptions,
     standing_budget: u64,
@@ -119,11 +135,59 @@ fn prime(
   let fixed = fit(index.all_records, pins, "standing", "pinned", standing_budget, now_ns)
   let taken = Set.new<str>()
   for item in fixed.layer.items { let _ = taken.insert(item.id.clone()) }
-  let matches = Vec.new<store.Fact>()
-  for m in index.search_weighted(query, 1000, cues, [], active_day, opts) {
-    if !taken.contains(m.id) { matches.push(m.clone()) }
+
+  let eff_goals = if opts.disable_working_self { Vec.new<str>() } else { goals }
+  let cued_candidates = Vec.new<PrimeCandidate>()
+
+  if !opts.disable_triggers {
+    let trig_cues = if opts.disable_cues { store.Cues {} } else { cues.clone() }
+    let trig_hits = Vec.new<ScoredTriggerRow>()
+    for i in 0..index.records.len() {
+      let m = index.records[i]
+      if taken.contains(m.id) { continue }
+      let ts = trigger_score(m, query, trig_cues)
+      if ts > 0.0 {
+        let r_val = effective_retrievability(m, active_day, opts.disable_spaced_use, opts.disable_salience)
+        let sal = if opts.disable_salience { 0.0 } else { m.salience }
+        let g_mult = if eff_goals.is_empty() { 1.0 } else { goal_bias_multiplier(m, eff_goals) }
+        let r_score = rank_multiplier(r_val, sal) * g_mult
+        trig_hits.push(ScoredTriggerRow { row: i, trig: ts, rank: r_score })
+      }
+    }
+    trig_hits.sort_by(|a, b| {
+      if a.trig > b.trig { .Less }
+      else if a.trig < b.trig { .Greater }
+      else if a.rank > b.rank { .Less }
+      else if a.rank < b.rank { .Greater }
+      else if a.row < b.row { .Less }
+      else if a.row > b.row { .Greater }
+      else { .Equal }
+    })
+    for hit in trig_hits {
+      let m = index.records[hit.row]
+      if taken.insert(m.id.clone()) {
+        cued_candidates.push(PrimeCandidate { fact: m.clone(), why: "triggered" })
+      }
+    }
   }
-  let hits = fit(index.all_records, matches, "cued", "matches_event", budget, now_ns)
+
+  for m in index.search_weighted_with_goals(query, 1000, cues, [], active_day, opts, eff_goals) {
+    if taken.insert(m.id.clone()) {
+      cued_candidates.push(PrimeCandidate { fact: m.clone(), why: "matches_event" })
+    }
+  }
+
+  if !eff_goals.is_empty() {
+    for g in eff_goals {
+      for m in index.search_weighted_with_goals(g, 1000, store.Cues {}, [], active_day, opts, eff_goals) {
+        if goal_bias_multiplier(m, eff_goals) > 1.0 && taken.insert(m.id.clone()) {
+          cued_candidates.push(PrimeCandidate { fact: m.clone(), why: "working_self" })
+        }
+      }
+    }
+  }
+
+  let hits = fit_candidates(index.all_records, cued_candidates, "cued", budget, now_ns)
   let hash = digest(std.json.encode(Context { cued: hits.layer.text.clone(), standing: fixed.layer.text.clone() }))
   let logged = Vec.new<store.Logged>()
   log_items("standing", fixed.layer.items, mut logged)

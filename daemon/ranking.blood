@@ -39,7 +39,12 @@ struct SearchOptions {
   disable_floor: bool = false,
   disable_spaced_use: bool = false,
   disable_salience: bool = false,
+  disable_fade: bool = false,
+  disable_triggers: bool = false,
+  disable_consolidation: bool = false,
+  disable_working_self: bool = false,
   include_superseded: bool = false,
+  include_faded: bool = false,
 }
 
 fn apply_disable_mechanism(mut opts: SearchOptions, name: str) -> bool {
@@ -49,16 +54,31 @@ fn apply_disable_mechanism(mut opts: SearchOptions, name: str) -> bool {
     "floor" => { opts.disable_floor = true; true },
     "spaced_use" => { opts.disable_spaced_use = true; true },
     "salience" => { opts.disable_salience = true; true },
+    "fade" => { opts.disable_fade = true; true },
+    "triggers" => { opts.disable_triggers = true; true },
+    "consolidation" => { opts.disable_consolidation = true; true },
+    "working_self" => { opts.disable_working_self = true; true },
     _ => false,
   }
 }
 
 fn record_visible_for_options(r: store.Fact, opts: SearchOptions) -> bool {
-  if opts.include_superseded { return true }
-  if opts.disable_supersession {
-    return !r.change_note
+  if opts.disable_consolidation && r.source_type == "consolidated" {
+    return false
   }
-  r.status != "superseded"
+  if opts.disable_supersession && r.change_note {
+    return false
+  }
+  if r.status == "superseded" {
+    return opts.include_superseded || opts.disable_supersession
+  }
+  if r.status == "faded" {
+    return opts.include_faded || opts.disable_fade
+  }
+  if r.status == "demoted" {
+    return false
+  }
+  true
 }
 
 @derive(Copy)
@@ -89,14 +109,23 @@ fn index_from_cached(move cached: store.CachedIndex) -> Index {
 }
 
 fn index_from_cached_with_options(move cached: store.CachedIndex, opts: SearchOptions) -> Index {
-  let all_kept = true
+  let episodes = Map.new<str, Option<str>>()
   for r in cached.records {
-    if !record_visible_for_options(r, opts) {
-      all_kept = false
-      break
+    if r.kind == "episode" && r.status != "superseded" {
+      episodes.insert(r.id.clone(), r.audience_id.clone())
     }
   }
-  if all_kept {
+  let excluded = Set.new<str>()
+  for r in cached.records {
+    if !record_visible_for_options(r, opts) { let _ = excluded.insert(r.id.clone()) }
+    for source in r.derived_from {
+      if episodes.lookup(source) != .Some(r.audience_id.clone()) {
+        let _ = excluded.insert(r.id.clone())
+        break
+      }
+    }
+  }
+  if excluded.is_empty() {
     let postings = convert_postings(cached.postings)
     let cue_postings = convert_postings(cached.cue_postings)
     let all_records = cached.records.clone()
@@ -112,7 +141,7 @@ fn index_from_cached_with_options(move cached: store.CachedIndex, opts: SearchOp
   let all_records = cached.records.clone()
   let kept = Vec.new<store.Fact>()
   for r in move cached.records {
-    if record_visible_for_options(r, opts) {
+    if !excluded.contains(r.id) {
       kept.push(move r)
     }
   }
@@ -173,14 +202,15 @@ fn add_structured_cue_scores(
 @derive(Copy)
 struct Ranked { row: u64, score: f64 }
 
-fn Index.search_weighted(
+fn Index.search_weighted_with_goals(
     index: Index,
     query: str,
     limit: u64,
     cues: store.Cues,
     any_cues: Vec<str>,
     active_day: u64,
-    opts: SearchOptions) -> Vec<store.Fact> {
+    opts: SearchOptions,
+    goals: Vec<str>) -> Vec<store.Fact> {
   let n = index.records.len()
   if n == 0 { return [] }
 
@@ -266,7 +296,9 @@ fn Index.search_weighted(
     }
     let r = effective_retrievability(index.records[i], active_day, opts.disable_spaced_use, opts.disable_salience)
     let sal = if opts.disable_salience { 0.0 } else { index.records[i].salience }
-    let score = weighted_score(relevance, r, sal)
+    let base_score = weighted_score(relevance, r, sal)
+    let g_mult = if opts.disable_working_self || goals.is_empty() { 1.0 } else { goal_bias_multiplier(index.records[i], goals) }
+    let score = base_score * g_mult
     if score > 0.0 {
       ranked.push(Ranked { row: i, score })
     }
@@ -282,6 +314,17 @@ fn Index.search_weighted(
   let results = Vec.new<store.Fact>()
   for hit in ranked { results.push(index.records[hit.row].clone()) }
   results
+}
+
+fn Index.search_weighted(
+    index: Index,
+    query: str,
+    limit: u64,
+    cues: store.Cues,
+    any_cues: Vec<str>,
+    active_day: u64,
+    opts: SearchOptions) -> Vec<store.Fact> {
+  index.search_weighted_with_goals(query, limit, cues, any_cues, active_day, opts, [])
 }
 
 fn Index.search(index: Index, query: str, limit: u64) -> Vec<store.Fact> {

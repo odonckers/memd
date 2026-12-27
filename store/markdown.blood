@@ -3,6 +3,11 @@ namespace store
 pub const MAX_PAYLOAD_DEPTH: u64 = 32
 pub const MAX_CUE_ITEMS: u64 = 64
 pub const MAX_CUE_CHARS: u64 = 256
+pub const MAX_TRIGGER_ITEMS: u64 = 32
+pub const MAX_TRIGGER_CHARS: u64 = 256
+pub const MAX_DERIVED_FROM: u64 = 50
+pub const MAX_AUDIENCE_ID_CHARS: u64 = 128
+pub const MAX_GIST_CHARS: u64 = 1000
 pub const MAX_STABILITY: f64 = 3650.0
 
 pub fn valid_kind(kind: str) -> bool {
@@ -17,6 +22,29 @@ pub fn valid_status(status: str) -> bool {
 pub fn valid_change_reason(reason: str) -> bool {
   let n = characters(reason)
   n >= 1 && n <= 2000 && !reason.trim().is_empty()
+}
+
+pub fn valid_gist(gist: str) -> bool {
+  let n = characters(gist)
+  n >= 1 && n <= MAX_GIST_CHARS && !gist.trim().is_empty()
+}
+
+pub fn valid_trigger_list(items: Vec<str>) -> bool {
+  if items.len() > MAX_TRIGGER_ITEMS { return false }
+  for s in items {
+    let n = characters(s)
+    if n < 1 || n > MAX_TRIGGER_CHARS || s.trim().is_empty() { return false }
+  }
+  true
+}
+
+pub fn valid_audience_id(text: str) -> bool {
+  let n = characters(text)
+  if n < 1 || n > MAX_AUDIENCE_ID_CHARS || text.trim().is_empty() { return false }
+  for ch in text.chars() {
+    if ch < 32 || ch == 127 || (ch >= 128 && ch <= 159) { return false }
+  }
+  true
 }
 
 /// Structured recall cues indexed by IDF across active records.
@@ -100,13 +128,22 @@ pub struct Fact {
   superseded_by: Option<str> = .None,
   change_reason: Option<str> = .None,
   change_note: bool = false,
+  gist: Option<str> = .None,
+  trigger: Vec<str> = [],
+  success_count: u64 = 0,
+  failure_count: u64 = 0,
+  derived_from: Vec<str> = [],
+  audience_id: Option<str> = .None,
 }
 
 pub fn Fact.has_wire_phase3_metadata(f: Fact) -> bool {
   f.status != "active" || f.salience > 0.0 || f.stability != 1.0 ||
     f.use_count > 0 || !f.cues.is_empty() ||
     f.supersedes.is_some() || f.superseded_by.is_some() ||
-    f.change_reason.is_some() || f.change_note
+    f.change_reason.is_some() || f.change_note ||
+    f.gist.is_some() || !f.trigger.is_empty() ||
+    f.success_count > 0 || f.failure_count > 0 ||
+    !f.derived_from.is_empty() || f.audience_id.is_some()
 }
 
 pub fn Fact.has_phase3_metadata(f: Fact) -> bool {
@@ -143,6 +180,12 @@ pub fn encode_fact_wire(fact: Fact, include_weights: bool) -> str {
     out.push(",\"superseded_by\":${std.json.encode(fact.superseded_by)}")
     out.push(",\"change_reason\":${std.json.encode(fact.change_reason)}")
     out.push(",\"change_note\":${fact.change_note}")
+    out.push(",\"gist\":${std.json.encode(fact.gist)}")
+    out.push(",\"trigger\":${std.json.encode(fact.trigger)}")
+    out.push(",\"success_count\":${fact.success_count}")
+    out.push(",\"failure_count\":${fact.failure_count}")
+    out.push(",\"derived_from\":${std.json.encode(fact.derived_from)}")
+    out.push(",\"audience_id\":${std.json.encode(fact.audience_id)}")
   }
   out.push("}")
   out
@@ -393,6 +436,11 @@ pub fn render_fact_with_stamps(fact: Fact, stamp: str, valid_to_stamp: Option<st
   if fact.supersedes is .Some(sup) { let _ = parse_canonical_uuid_checked(sup)? }
   if fact.superseded_by is .Some(by) { let _ = parse_canonical_uuid_checked(by)? }
   if fact.change_reason is .Some(cr) && !valid_change_reason(cr) { fail Invalid {} }
+  if fact.gist is .Some(g) && !valid_gist(g) { fail Invalid {} }
+  if !valid_trigger_list(fact.trigger) { fail Invalid {} }
+  if fact.derived_from.len() > MAX_DERIVED_FROM { fail Invalid {} }
+  for df_id in fact.derived_from { let _ = parse_canonical_uuid_checked(df_id)? }
+  if fact.audience_id is .Some(aud) && !valid_audience_id(aud) { fail Invalid {} }
   let is_minimal_note = fact.written_by == "person" && fact.source_type == "user_stated" &&
                         fact.channel_id.is_none() && fact.subject_ids.is_empty() &&
                         fact.valid_to.is_none() && fact.payload.is_empty() &&
@@ -441,6 +489,24 @@ pub fn render_fact_with_stamps(fact: Fact, stamp: str, valid_to_stamp: Option<st
   }
   if fact.change_note {
     header.push("change_note = true\n")
+  }
+  if fact.gist is .Some(g) {
+    header.push("gist = ${toml_quote(g)}\n")
+  }
+  if !fact.trigger.is_empty() {
+    header.push("trigger = ${encode_toml_str_list(fact.trigger)}\n")
+  }
+  if fact.success_count > 0 {
+    header.push("success_count = ${fact.success_count}\n")
+  }
+  if fact.failure_count > 0 {
+    header.push("failure_count = ${fact.failure_count}\n")
+  }
+  if !fact.derived_from.is_empty() {
+    header.push("derived_from = ${encode_toml_str_list(fact.derived_from)}\n")
+  }
+  if fact.audience_id is .Some(aud) {
+    header.push("audience_id = ${toml_quote(aud)}\n")
   }
   if !fact.cues.is_empty() {
     header.push("[cues]\n")
@@ -745,6 +811,22 @@ fn parse_toml_cue_list(raw_val: str) -> Vec<str> fails { Invalid } {
   out
 }
 
+fn parse_toml_trigger_list(raw_val: str) -> Vec<str> fails { Invalid } {
+  let vc = TomlCursor { text: raw_val.clone(), pos: 0 }
+  let v = vc.read_value(0)?
+  vc.skip_ws()
+  if vc.pos != vc.text.len() { fail Invalid {} }
+  let .List { items } = v else { fail Invalid {} }
+  if items.len() > MAX_TRIGGER_ITEMS { fail Invalid {} }
+  let out = Vec.new<str>()
+  for i in 0..items.len() {
+    let .Str { value: s } = items[i] else { fail Invalid {} }
+    out.push(s.clone())
+  }
+  if !valid_trigger_list(out) { fail Invalid {} }
+  out
+}
+
 /// Decode a supported file against its expected UUID and supplied mind and modification time.
 pub fn parse_fact(file: str, id: str, agent: str, updated: str) -> StoredFact fails { Invalid, std.Malformed } {
   if std.Uuid.parse(id)?.text() != id { fail Invalid {} }
@@ -798,6 +880,12 @@ pub fn parse_fact(file: str, id: str, agent: str, updated: str) -> StoredFact fa
   let got_superseded_by: Option<str> = .None
   let got_change_reason: Option<str> = .None
   let got_change_note = false
+  let got_gist: Option<str> = .None
+  let got_trigger = Vec.new<str>()
+  let got_success_count: u64 = 0
+  let got_failure_count: u64 = 0
+  let got_derived_from = Vec.new<str>()
+  let got_audience_id: Option<str> = .None
   let got_cues = Cues {}
   let payload = Map.new<str, std.json.Value>()
   let section: TomlSection = .Top
@@ -972,6 +1060,49 @@ pub fn parse_fact(file: str, id: str, agent: str, updated: str) -> StoredFact fa
         else if raw_val == "false" { got_change_note = false }
         else { fail Invalid {} }
       },
+      "gist" => {
+        seen_phase3 = true
+        let vc = TomlCursor { text: raw_val, pos: 0 }
+        let s = vc.read_string()?
+        vc.skip_ws()
+        if vc.pos != vc.text.len() || !valid_gist(s) { fail Invalid {} }
+        got_gist = .Some(s)
+      },
+      "trigger" => {
+        seen_phase3 = true
+        got_trigger = parse_toml_trigger_list(raw_val)?
+      },
+      "success_count" => {
+        seen_phase3 = true
+        got_success_count = parse_toml_u64(raw_val)?
+      },
+      "failure_count" => {
+        seen_phase3 = true
+        got_failure_count = parse_toml_u64(raw_val)?
+      },
+      "derived_from" => {
+        seen_phase3 = true
+        let vc = TomlCursor { text: raw_val, pos: 0 }
+        let v = vc.read_value(0)?
+        vc.skip_ws()
+        if vc.pos != vc.text.len() { fail Invalid {} }
+        let .List { items } = v else { fail Invalid {} }
+        if items.len() > MAX_DERIVED_FROM { fail Invalid {} }
+        let dfs = Vec.new<str>()
+        for i in 0..items.len() {
+          let .Str { value: su } = items[i] else { fail Invalid {} }
+          dfs.push(parse_canonical_uuid(su)?)
+        }
+        got_derived_from = dfs
+      },
+      "audience_id" => {
+        seen_phase3 = true
+        let vc = TomlCursor { text: raw_val, pos: 0 }
+        let s = vc.read_string()?
+        vc.skip_ws()
+        if vc.pos != vc.text.len() || !valid_audience_id(s) { fail Invalid {} }
+        got_audience_id = .Some(s)
+      },
       _ => fail Invalid {},
     }
   }
@@ -1013,6 +1144,9 @@ pub fn parse_fact(file: str, id: str, agent: str, updated: str) -> StoredFact fa
     last_reviewed_day: got_last_reviewed_day, use_count: got_use_count,
     cues: got_cues, supersedes: got_supersedes, superseded_by: got_superseded_by,
     change_reason: got_change_reason, change_note: got_change_note,
+    gist: got_gist, trigger: got_trigger,
+    success_count: got_success_count, failure_count: got_failure_count,
+    derived_from: got_derived_from, audience_id: got_audience_id,
   }
   StoredFact { fact, recorded, stamp, explicit_pin: true, valid_to_stamp: got_valid_to_stamp }
 }
