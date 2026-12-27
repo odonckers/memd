@@ -1,7 +1,7 @@
 namespace store
 
 pub const CACHE_MAGIC: str = "MEMDIDX1"
-pub const CACHE_VERSION: u64 = 2
+pub const CACHE_VERSION: u64 = 3
 const MAX_CACHE_BYTES: u64 = 67108864
 
 /// Document tokenization shared by the index cache and BM25 ranker.
@@ -50,6 +50,7 @@ pub struct CachedIndex {
   lengths: Vec<u64>,
   total: u64,
   postings: Map<str, Vec<Posting>>,
+  cue_postings: Map<str, Vec<Posting>> = Map.new(),
 }
 
 pub fn fingerprint_matches(a: Vec<FileStamp>, b: Vec<FileStamp>) -> bool {
@@ -175,6 +176,25 @@ fn compute_cache_digest(cache: CachedIndex) -> Option<str> {
       push_framed_str(mut b, k)
       if !push_canonical_value(mut b, v, 0) { return .None }
     }
+    push_framed_str(mut b, r.status)
+    push_framed_str(mut b, std.json.encode(r.salience))
+    push_framed_str(mut b, std.json.encode(r.stability))
+    b.push_u64_le(r.last_reviewed_day)
+    b.push_u64_le(r.use_count)
+    b.push_u64_le(r.cues.who.len())
+    for s in r.cues.who { push_framed_str(mut b, s) }
+    b.push_u64_le(r.cues.where_at.len())
+    for s in r.cues.where_at { push_framed_str(mut b, s) }
+    b.push_u64_le(r.cues.task.len())
+    for s in r.cues.task { push_framed_str(mut b, s) }
+    b.push_u64_le(r.cues.entities.len())
+    for s in r.cues.entities { push_framed_str(mut b, s) }
+    b.push_u64_le(r.cues.topic.len())
+    for s in r.cues.topic { push_framed_str(mut b, s) }
+    push_framed_opt_str(mut b, r.supersedes)
+    push_framed_opt_str(mut b, r.superseded_by)
+    push_framed_opt_str(mut b, r.change_reason)
+    b.push_byte(if r.change_note { 1 } else { 0 })
   }
   b.push_u64_le(cache.lengths.len())
   for l in cache.lengths { b.push_u64_le(l) }
@@ -192,11 +212,39 @@ fn compute_cache_digest(cache: CachedIndex) -> Option<str> {
       b.push_u64_le(h.frequency)
     }
   }
+  let cterms = Vec.new<str>()
+  for t in cache.cue_postings.keys_view() { cterms.push(t.clone()) }
+  cterms.sort_by(|x, y| std.text.cmp(x, y))
+  b.push_u64_le(cterms.len())
+  for t in cterms {
+    let .Some(hits) = cache.cue_postings.lookup(t) else { return .None }
+    push_framed_str(mut b, t)
+    b.push_u64_le(hits.len())
+    for h in hits {
+      b.push_u64_le(h.row)
+      b.push_u64_le(h.frequency)
+    }
+  }
   .Some(std.enc.hex_32(std.crypto.sha256(b.view_of())))
+}
+
+fn collect_cue_field_keys(field: str, values: Vec<str>, mut keys: Set<str>) {
+  for raw in values {
+    let norm = normalize_cue_value(raw)
+    if norm.is_empty() { continue }
+    let _ = keys.insert("$field:$norm")
+    let _ = keys.insert("any:$norm")
+    for tok in lexemes(norm, norm.len()) {
+      if characters(tok) >= 3 {
+        let _ = keys.insert("tok:$tok")
+      }
+    }
+  }
 }
 
 pub fn build_cached_index(agent: str, move fingerprint: Vec<FileStamp>, move records: Vec<Fact>) -> CachedIndex {
   let postings = Map.new<str, Vec<Posting>>()
+  let cue_postings = Map.new<str, Vec<Posting>>()
   let lengths = Vec.new<u64>()
   let total: u64 = 0
   for i in 0..records.len() {
@@ -212,6 +260,17 @@ pub fn build_cached_index(agent: str, move fingerprint: Vec<FileStamp>, move rec
     for term in counts.keys_view() {
       postings.push_entry(term.clone(), Posting { row: i, frequency: counts.lookup(term) ?? 0 })
     }
+    if !records[i].cues.is_empty() {
+      let cue_keys = Set.new<str>()
+      collect_cue_field_keys("who", records[i].cues.who, mut cue_keys)
+      collect_cue_field_keys("where", records[i].cues.where_at, mut cue_keys)
+      collect_cue_field_keys("task", records[i].cues.task, mut cue_keys)
+      collect_cue_field_keys("entities", records[i].cues.entities, mut cue_keys)
+      collect_cue_field_keys("topic", records[i].cues.topic, mut cue_keys)
+      for ck in cue_keys.items_view() {
+        cue_postings.push_entry(ck.clone(), Posting { row: i, frequency: 1 })
+      }
+    }
   }
   let built = CachedIndex {
     magic: CACHE_MAGIC.clone(),
@@ -223,6 +282,7 @@ pub fn build_cached_index(agent: str, move fingerprint: Vec<FileStamp>, move rec
     lengths,
     total,
     postings,
+    cue_postings,
   }
   built.digest = compute_cache_digest(built) ?? ""
   built
@@ -253,6 +313,12 @@ pub fn decode_cache(raw: str, agent: str) -> Option<CachedIndex> {
   if sum != cache.total { return .None }
   for term in cache.postings.keys_view() {
     let .Some(hits) = cache.postings.lookup(term) else { return .None }
+    for hit in hits {
+      if hit.row >= n { return .None }
+    }
+  }
+  for term in cache.cue_postings.keys_view() {
+    let .Some(hits) = cache.cue_postings.lookup(term) else { return .None }
     for hit in hits {
       if hit.row >= n { return .None }
     }

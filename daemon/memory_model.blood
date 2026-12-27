@@ -1,0 +1,89 @@
+namespace memd
+
+// Pure human-memory weighting model (FSRS DSR + write-once outcome salience).
+// Free of host/OS effects so every curve and invariant is VM-testable.
+
+fn valid_outcome_signal(sig: str) -> bool {
+  sig == "correction" || sig == "high_stakes" || sig == "surprise" || sig == "confirmation"
+}
+
+fn compute_salience(signals: Vec<str>) -> f64 fails { store.Invalid } {
+  if signals.len() > 16 { fail store.Invalid {} }
+  let seen = Set.new<str>()
+  let total: f64 = 0.0
+  for sig in signals {
+    let add: f64 = match sig {
+      "correction" => 0.45,
+      "high_stakes" => 0.45,
+      "surprise" => 0.35,
+      "confirmation" => 0.25,
+      _ => fail store.Invalid {},
+    }
+    if seen.insert(sig.clone()) {
+      total = total + add
+    }
+  }
+  if total > 1.0 { 1.0 } else { total }
+}
+
+fn initial_stability(salience: f64) -> f64 {
+  if salience <= 0.0 { return 1.0 }
+  if salience >= 1.0 { return 10.0 }
+  let ten: f64 = 10.0
+  let s = (salience * ten.ln()).exp()
+  std.f64.clamp(s, 1.0, 10.0)
+}
+
+fn elapsed_active_days(active_day: u64, last_reviewed_day: u64) -> u64 {
+  if active_day > last_reviewed_day { active_day - last_reviewed_day } else { 0 }
+}
+
+fn retrievability(elapsed_days: u64, stability: f64) -> f64 {
+  if elapsed_days == 0 { return 1.0 }
+  let s = if stability <= 0.0 { 1.0 } else { stability }
+  let base = 1.0 + (19.0 / 81.0) * (elapsed_days.to_f64() / s)
+  1.0 / base.sqrt()
+}
+
+priv fn effective_retrievability(fact: store.Fact, active_day: u64, disable_spaced_use: bool, disable_salience: bool) -> f64 {
+  if disable_spaced_use || fact.change_note || fact.pinned { return 1.0 }
+  let elapsed = elapsed_active_days(active_day, fact.last_reviewed_day)
+  if elapsed == 0 { return 1.0 }
+  let s = if disable_salience && fact.salience > 0.0 {
+    std.f64.max(0.5, fact.stability / initial_stability(fact.salience))
+  } else {
+    fact.stability
+  }
+  retrievability(elapsed, s)
+}
+
+fn rank_multiplier(r: f64, salience: f64) -> f64 {
+  if r == 1.0 && salience == 0.0 { return 1.0 }
+  0.6 + 0.4 * r + 0.3 * salience
+}
+
+fn weighted_score(relevance: f64, r: f64, salience: f64) -> f64 {
+  if relevance <= 0.0 { return 0.0 }
+  relevance * rank_multiplier(r, salience)
+}
+
+fn valid_use_outcome(outcome: str) -> bool {
+  outcome == "used" || outcome == "confirmed" || outcome == "corrected"
+}
+
+fn update_stability(stability: f64, elapsed_days: u64, outcome: str) -> f64 fails { store.Invalid } {
+  let s = if stability <= 0.0 { 1.0 } else { stability }
+  let r = retrievability(elapsed_days, s)
+  let g = 1.0 + (1.0 + elapsed_days.to_f64()).ln()
+  match outcome {
+    "used" => std.f64.min(store.MAX_STABILITY, s * (1.0 + 0.35 * g * (1.2 - 0.5 * r))),
+    "confirmed" => std.f64.min(store.MAX_STABILITY, s * (1.0 + 0.75 * g * (1.3 - 0.4 * r))),
+    "corrected" => std.f64.max(0.5, s * 0.45),
+    _ => fail store.Invalid {},
+  }
+}
+
+fn valid_mechanism_name(name: str) -> bool {
+  name == "supersession" || name == "cues" || name == "floor" ||
+    name == "spaced_use" || name == "salience"
+}

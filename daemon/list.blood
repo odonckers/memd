@@ -1,14 +1,56 @@
 namespace memd
 
-@derive(std.Json)
-struct Page { memories: Vec<store.Fact>, next: Option<str> }
+fn parse_cue_query_param(raw: str, mut cues: store.Cues, mut any_cues: Vec<str>) -> bool {
+  if raw.trim().is_empty() { return false }
+  let colon_opt: Option<u64> = try raw.find(":")
+  if colon_opt is .Some(colon) {
+    let field = raw[0..colon].clone()
+    let val = raw[colon + 1..raw.len()].clone()
+    let vn = characters(val)
+    if vn < 1 || vn > store.MAX_CUE_CHARS || val.trim().is_empty() { return false }
+    match field {
+      "who" => {
+        if cues.who.len() >= store.MAX_CUE_ITEMS { return false }
+        cues.who.push(move val)
+      },
+      "where" => {
+        if cues.where_at.len() >= store.MAX_CUE_ITEMS { return false }
+        cues.where_at.push(move val)
+      },
+      "task" => {
+        if cues.task.len() >= store.MAX_CUE_ITEMS { return false }
+        cues.task.push(move val)
+      },
+      "entities" => {
+        if cues.entities.len() >= store.MAX_CUE_ITEMS { return false }
+        cues.entities.push(move val)
+      },
+      "topic" => {
+        if cues.topic.len() >= store.MAX_CUE_ITEMS { return false }
+        cues.topic.push(move val)
+      },
+      _ => return false,
+    }
+    return true
+  }
+  let n = characters(raw)
+  if n < 1 || n > store.MAX_CUE_CHARS { return false }
+  if any_cues.len() >= store.MAX_CUE_ITEMS { return false }
+  any_cues.push(raw.clone())
+  true
+}
 
-fn list_facts(db: store.Store, r: Request, cache_dir: str) -> Reply needs { std.os.Libc, std.sys.Fs }
+fn list_facts(db: store.Store, r: Request, state: str, cache_dir: str) -> Reply
+    needs { std.os.Libc, std.sys.Fs }
     fails { std.os.Errno, store.Invalid, std.sys.IoError, std.Malformed } {
   let query: Option<str> = .None
   let limit: u64 = 50
   let cursor = "0"
   let pinned = false
+  let include_weights = false
+  let opts = SearchOptions {}
+  let query_cues = store.Cues {}
+  let any_cues = Vec.new<str>()
   let kinds = Set.new<str>()
   for param in r.query {
     let value = param.value.clone()
@@ -20,6 +62,27 @@ fn list_facts(db: store.Store, r: Request, cache_dir: str) -> Reply needs { std.
       "pinned" => {
         if value != "true" && value != "false" { return bad("`pinned` must be true or false.") }
         pinned = value == "true"
+      },
+      "include_weights" => {
+        if value != "true" && value != "false" { return bad("`include_weights` must be true or false.") }
+        include_weights = value == "true"
+      },
+      "include_superseded" => {
+        if value != "true" && value != "false" { return bad("`include_superseded` must be true or false.") }
+        opts.include_superseded = value == "true"
+      },
+      "cue" => {
+        if !parse_cue_query_param(value, mut query_cues, mut any_cues) {
+          return bad("`cue` must be a non-empty term or `field:value` where field is who, where, task, entities or topic.")
+        }
+      },
+      "disable" => {
+        if value.is_empty() { return bad("`disable` must name a known mechanism.") }
+        for part in value.split(",") {
+          if !apply_disable_mechanism(mut opts, part) {
+            return bad("`disable` must be supersession, cues, floor, spaced_use or salience.")
+          }
+        }
       },
       "q" => { query = .Some(value) },
       "limit" => {
@@ -33,11 +96,23 @@ fn list_facts(db: store.Store, r: Request, cache_dir: str) -> Reply needs { std.
   let offset = try { std.num.parse_u64(cursor)? } catch {
     std.Malformed { .. } | std.Overflow { .. } => return bad("`cursor` is not one this server gave."),
   }
+  let active_day = store.read_active_day(state, r.agent)?
   let matches = Vec.new<store.Fact>()
-  let index = index_from_cached(db.load_index(r.agent, cache_dir)?)
+  let index = index_from_cached_with_options(db.load_index(r.agent, cache_dir)?, opts)
+  let has_cues = !query_cues.is_empty() || !any_cues.is_empty()
   match query {
-    .None => { matches = index.records },
-    .Some(text) => { if !text.is_empty() { matches = index.search(text, text.len()) } },
+    .None => {
+      if has_cues {
+        matches = index.search_weighted("", 0, query_cues, any_cues, active_day, opts)
+      } else {
+        matches = index.records
+      }
+    },
+    .Some(text) => {
+      if !text.is_empty() || has_cues {
+        matches = index.search_weighted(text, text.len(), query_cues, any_cues, active_day, opts)
+      }
+    },
   }
   if !kinds.is_empty() {
     let selected = Vec.new<store.Fact>()
@@ -56,6 +131,5 @@ fn list_facts(db: store.Store, r: Request, cache_dir: str) -> Reply needs { std.
   let start = std.num.min(offset, matches.len())
   let end = std.num.min(start + limit, matches.len())
   let next: Option<str> = if end < matches.len() { .Some("$end") } else { .None }
-  let page = Page { memories: matches.slice(start, end), next }
-  Reply { status: 200, body: std.json.encode(page) }
+  Reply { status: 200, body: store.encode_page_wire(matches.slice(start, end), next, include_weights) }
 }

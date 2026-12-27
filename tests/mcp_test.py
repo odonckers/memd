@@ -21,6 +21,8 @@ EXPECTED_TOOLS = {
     "memory_forget",
     "memory_recall",
     "memory_prime",
+    "memory_supersede",
+    "memory_use",
 }
 
 

@@ -10,8 +10,8 @@ See [docs/architecture.md](docs/architecture.md) for the workspace layout, locki
 
 - `memd paths` prints the resolved `config`, `minds`, `log`, `index`, and `socket` paths without creating files or opening a socket.
 - `memd serve [--listen <ip:port>]` locks the runtime directory and `minds/` directory, validates the access policy, and serves the memory HTTP/1.1 protocol on an owner-only `0600` Unix socket (and, only when `--listen <ip:port>` is explicitly passed, also on that TCP socket address in the same single-writer poll loop).
-- `memd backup <dest>` copies `minds/` and `primings.jsonl` offline into a new `0700` destination directory via atomic staging.
-- `memd restore <src>` preflight-validates and restores a backup offline into an empty store with `0700` directories and `0600` files.
+- `memd backup <dest>` copies `minds/`, `primings.jsonl`, and `clocks/` offline into a new `0700` destination directory via atomic staging.
+- `memd restore <src>` preflight-validates and restores a backup offline into an empty store with `0700` directories and `0600` files (preserving backwards compatibility with older backups that have no `clocks/` directory).
 - `memd reindex [--agent <name>]` rebuilds and verifies the per-agent `0600` local index cache offline.
 - `memd mcp [--socket <path> | --endpoint tcp://<ip>:<port>] [--agent <name>]` runs the open MCP JSON-RPC 2.0 stdio bridge against a local `memd serve` Unix socket or a remote `memd serve --listen` TCP endpoint.
 
@@ -118,7 +118,7 @@ With an absolute `XDG_RUNTIME_DIR`, the socket path is `$XDG_RUNTIME_DIR/botd-me
 2. Run `memd backup "$HOME/memory-backup"` with a new absolute destination path. Confirm `backed up to` on stdout.
 3. On a stopped empty destination, run `memd restore "$HOME/memory-backup"`. Confirm `restored from` on stdout.
 
-Both commands reject symlinks, hard links, and special files in `minds/` and at `primings.jsonl`.
+Both commands reject symlinks, hard links, and special files in `minds/`, `clocks/`, and at `primings.jsonl`.
 
 ## Verification
 

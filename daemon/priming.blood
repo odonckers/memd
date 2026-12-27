@@ -96,7 +96,17 @@ fn log_items(layer: str, entries: Vec<Item>, mut items: Vec<store.Logged>) {
   }
 }
 
-fn prime(index: Index, query: str, standing_budget: u64, budget: u64, cached: str, state: str, agent: str) -> str
+fn prime(
+    index: Index,
+    query: str,
+    cues: store.Cues,
+    active_day: u64,
+    opts: SearchOptions,
+    standing_budget: u64,
+    budget: u64,
+    cached: str,
+    state: str,
+    agent: str) -> str
     needs { std.os.Libc, std.sys.Clock, std.sys.Random }
     fails { store.Invalid, std.os.Errno } {
   let decision = std.Uuid.v7()?.text()
@@ -106,14 +116,14 @@ fn prime(index: Index, query: str, standing_budget: u64, budget: u64, cached: st
     let m = index.records[index.records.len() - i - 1]
     if m.pinned { pins.push(m.clone()) }
   }
-  let fixed = fit(index.records, pins, "standing", "pinned", standing_budget, now_ns)
+  let fixed = fit(index.all_records, pins, "standing", "pinned", standing_budget, now_ns)
   let taken = Set.new<str>()
   for item in fixed.layer.items { let _ = taken.insert(item.id.clone()) }
   let matches = Vec.new<store.Fact>()
-  for m in index.search(query, 1000) {
+  for m in index.search_weighted(query, 1000, cues, [], active_day, opts) {
     if !taken.contains(m.id) { matches.push(m.clone()) }
   }
-  let hits = fit(index.records, matches, "cued", "matches_event", budget, now_ns)
+  let hits = fit(index.all_records, matches, "cued", "matches_event", budget, now_ns)
   let hash = digest(std.json.encode(Context { cued: hits.layer.text.clone(), standing: fixed.layer.text.clone() }))
   let logged = Vec.new<store.Logged>()
   log_items("standing", fixed.layer.items, mut logged)

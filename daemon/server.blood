@@ -9,7 +9,12 @@ fn authorized(home: Home, r: Request, call: str) -> bool
     needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
   try {
     let grants = policy(home.policy)?
-    grants.allows(r.agent, r.token, call, std.time.wall_ns() / 1000000)
+    let now = std.time.wall_ns() / 1000000
+    if call == "clock_read" {
+      return grants.allows(r.agent, r.token, "list", now) ||
+             grants.allows(r.agent, r.token, "read", now)
+    }
+    grants.allows(r.agent, r.token, call, now)
   } catch { _ => { std.sys.Stdio.eprintln("memory policy rejected"); false } }
 }
 
@@ -285,7 +290,7 @@ fn run_serve(listen: Option<std.sys.SocketAddr>)
 fn run_backup(dest: str) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio } {
   try {
     let p = resolve_paths()?
-    store.backup(p.minds, p.log, dest)?
+    store.backup(p.minds, p.log, p.clocks, dest)?
     std.sys.Stdio.write_out(std.bytes.of_str("backed up to $dest\n"))?
     0
   } catch {
@@ -296,7 +301,7 @@ fn run_backup(dest: str) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio }
 fn run_restore(src: str) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio } {
   try {
     let p = resolve_paths()?
-    store.restore(p.minds, p.log, src)?
+    store.restore(p.minds, p.log, p.clocks, src)?
     std.sys.Stdio.write_out(std.bytes.of_str("restored from $src\n"))?
     0
   } catch {

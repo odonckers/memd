@@ -189,16 +189,42 @@ fn ensure_parents(path: str) needs { std.os.Libc } fails { Invalid, std.os.Errno
   }
 }
 
-/// Offline backup of minds/ and primings.jsonl into a new owner-only directory.
-pub fn backup(minds: str, log_path: str, dest: str) needs { std.os.Libc } fails { Invalid, std.os.Errno } {
+fn preflight_clocks_dir(dir: str) needs { std.os.Libc } fails { Invalid, std.os.Errno } {
+  check_real_dir(dir)?
+  for entry in mutation_entries(dir)? {
+    if entry.name.starts_with(".") || !entry.name.ends_with(".json") || entry.name.len() <= 5 {
+      fail Invalid {}
+    }
+    let agent = entry.name[0..entry.name.len() - 5].clone()
+    if !valid_agent(agent) { fail Invalid {} }
+    let cp = "$dir/${entry.name}"
+    preflight_regular(cp)?
+    let _ = read_clock_file(cp)?
+  }
+}
+
+fn clear_dir_children(dir: str) needs { std.os.Libc } {
+  let listing_opt: Option<Vec<std.sys.DirEntry>> = try mutation_entries(dir)
+  let .Some(entries) = listing_opt else { return }
+  for entry in entries {
+    let _ = try std.os.remove_all("$dir/${entry.name}")
+  }
+}
+
+/// Offline backup of minds/, primings.jsonl, and clocks/ into a new owner-only directory.
+pub fn backup(minds: str, log_path: str, clocks_dir: str, dest: str) needs { std.os.Libc } fails { Invalid, std.os.Errno } {
   if !dest.starts_with("/") || dest == "/" || dest.contains("\0") { fail Invalid {} }
   if !minds.starts_with("/") || minds == "/" || minds.contains("\0") { fail Invalid {} }
   if !log_path.starts_with("/") || log_path == "/" || log_path.contains("\0") { fail Invalid {} }
+  if !clocks_dir.starts_with("/") || clocks_dir == "/" || clocks_dir.contains("\0") { fail Invalid {} }
   check_path(dest)?
   check_path(minds)?
-  if paths_overlap(dest, minds) || paths_overlap(dest, log_path) { fail Invalid {} }
+  if paths_overlap(minds, log_path) || paths_overlap(minds, clocks_dir) || paths_overlap(log_path, clocks_dir) {
+    fail Invalid {}
+  }
+  if paths_overlap(dest, minds) || paths_overlap(dest, log_path) || paths_overlap(dest, clocks_dir) { fail Invalid {} }
   let stage = "$dest.staging"
-  if paths_overlap(stage, minds) || paths_overlap(stage, log_path) { fail Invalid {} }
+  if paths_overlap(stage, minds) || paths_overlap(stage, log_path) || paths_overlap(stage, clocks_dir) { fail Invalid {} }
   if present(dest)? || present(stage)? { fail Invalid {} }
   let dest_parent = parent_dir(dest)?
   if !present(minds)? { fail Invalid {} }
@@ -213,12 +239,20 @@ pub fn backup(minds: str, log_path: str, dest: str) needs { std.os.Libc } fails 
     check_path(log_path)?
     preflight_regular(log_path)?
   }
+  let has_clocks = present(clocks_dir)?
+  if has_clocks {
+    check_path(clocks_dir)?
+    preflight_clocks_dir(clocks_dir)?
+  }
 
   let ok: Option<()> = try {
     directory(stage)?
     copy_tree(minds, "$stage/minds")?
     if has_log {
       copy_file_synced(log_path, "$stage/primings.jsonl")?
+    }
+    if has_clocks {
+      copy_tree(clocks_dir, "$stage/clocks")?
     }
     std.os.sync_dir(stage)?
     std.os.rename(stage, dest)?
@@ -230,12 +264,16 @@ pub fn backup(minds: str, log_path: str, dest: str) needs { std.os.Libc } fails 
   }
 }
 
-/// Offline restore of minds/ and optional primings.jsonl into an empty destination store.
-pub fn restore(minds: str, log_path: str, src: str) needs { std.os.Libc } fails { Invalid, std.os.Errno } {
+/// Offline restore of minds/, optional primings.jsonl, and optional clocks/ into an empty destination store.
+pub fn restore(minds: str, log_path: str, clocks_dir: str, src: str) needs { std.os.Libc } fails { Invalid, std.os.Errno } {
   if !src.starts_with("/") || src == "/" || src.contains("\0") { fail Invalid {} }
   if !minds.starts_with("/") || minds == "/" || minds.contains("\0") { fail Invalid {} }
   if !log_path.starts_with("/") || log_path == "/" || log_path.contains("\0") { fail Invalid {} }
-  if paths_overlap(src, minds) || paths_overlap(src, log_path) { fail Invalid {} }
+  if !clocks_dir.starts_with("/") || clocks_dir == "/" || clocks_dir.contains("\0") { fail Invalid {} }
+  if paths_overlap(minds, log_path) || paths_overlap(minds, clocks_dir) || paths_overlap(log_path, clocks_dir) {
+    fail Invalid {}
+  }
+  if paths_overlap(src, minds) || paths_overlap(src, log_path) || paths_overlap(src, clocks_dir) { fail Invalid {} }
   check_path(src)?
   check_real_dir(src)?
 
@@ -246,12 +284,31 @@ pub fn restore(minds: str, log_path: str, src: str) needs { std.os.Libc } fails 
   let src_log = "$src/primings.jsonl"
   let has_src_log = present(src_log)?
   let log_dir = parent_dir(log_path)?
+  let log_name = leaf_name(log_path)?
+  let log_stage = "$log_dir/.$log_name.restore"
   if has_src_log {
     if log_dir == "/" { fail Invalid {} }
     preflight_regular(src_log)?
     preflight_parents(log_dir)?
-    if present(log_path)? { fail Invalid {} }
+    if present(log_path)? || present(log_stage)? { fail Invalid {} }
   }
+
+  let src_clocks = "$src/clocks"
+  let has_src_clocks = present(src_clocks)?
+  let clocks_parent = parent_dir(clocks_dir)?
+  let clocks_stage = "$clocks_dir.staging"
+  if present(clocks_dir)? {
+    check_path(clocks_dir)?
+    check_real_dir(clocks_dir)?
+    if !mutation_entries(clocks_dir)?.is_empty() { fail Invalid {} }
+  }
+  if has_src_clocks {
+    if clocks_parent == "/" { fail Invalid {} }
+    preflight_clocks_dir(src_clocks)?
+    preflight_parents(clocks_dir)?
+    if present(clocks_stage)? { fail Invalid {} }
+  }
+
   preflight_parents(minds)?
 
   ensure_parents(minds)?
@@ -260,11 +317,46 @@ pub fn restore(minds: str, log_path: str, src: str) needs { std.os.Libc } fails 
   db.verify_root()?
   ensure_tree_empty(minds)?
 
-  copy_tree(src_minds, minds)?
-  std.os.sync_dir(minds)?
-  if has_src_log {
-    ensure_parents(log_dir)?
-    copy_file_synced(src_log, log_path)?
-    std.os.sync_dir(log_dir)?
+  let clocks_committed = false
+  let log_committed = false
+  let ok: Option<()> = try {
+    if has_src_clocks {
+      ensure_parents(clocks_parent)?
+      if present(clocks_stage)? { fail Invalid {} }
+      if present(clocks_dir)? {
+        check_real_dir(clocks_dir)?
+        if !mutation_entries(clocks_dir)?.is_empty() { fail Invalid {} }
+      }
+      copy_tree(src_clocks, clocks_stage)?
+    }
+    if has_src_log {
+      ensure_parents(log_dir)?
+      if present(log_path)? || present(log_stage)? { fail Invalid {} }
+      copy_file_synced(src_log, log_stage)?
+    }
+    copy_tree(src_minds, minds)?
+    std.os.sync_dir(minds)?
+    if has_src_clocks {
+      std.os.rename(clocks_stage, clocks_dir)?
+      clocks_committed = true
+      std.os.sync_dir(clocks_parent)?
+    }
+    if has_src_log {
+      std.os.rename(log_stage, log_path)?
+      log_committed = true
+      std.os.sync_dir(log_dir)?
+    }
+  }
+  if ok.is_none() {
+    clear_dir_children(minds)
+    let _ = try std.os.remove_all(clocks_stage)
+    if clocks_committed {
+      let _ = try std.os.remove_all(clocks_dir)
+    }
+    std.os.unlink_quiet(log_stage)
+    if log_committed {
+      std.os.unlink_quiet(log_path)
+    }
+    fail Invalid {}
   }
 }

@@ -253,3 +253,194 @@ test "MCP credentials file binding enforces exact Unix or TCP match and rejects 
     assert mcp_select_credential(unix_target, "scout", doc).is_none()
   }
 }
+
+test "DSR retrievability, spaced-use stability, outcome-only salience, and rank multiplier invariants" {
+  // 1. Outcome-only salience: deduplicated, clamped [0, 1], rejects unknown signals
+  assert compute_salience([])? == 0.0
+  assert compute_salience(["confirmation"])? == 0.25
+  assert compute_salience(["surprise"])? == 0.35
+  assert compute_salience(["correction"])? == 0.45
+  assert compute_salience(["correction", "correction"])? == 0.45
+  assert compute_salience(["correction", "high_stakes"])? == 0.9
+  assert compute_salience(["correction", "high_stakes", "surprise"])? == 1.0
+  let bad_sig: Option<f64> = try compute_salience(["CRITICAL!!!"])
+  assert bad_sig.is_none()
+
+  // 2. Initial stability 10^salience in [1.0, 10.0]
+  assert initial_stability(0.0) == 1.0
+  assert initial_stability(1.0) == 10.0
+  let s_half = initial_stability(0.5)
+  assert s_half > 3.162277 && s_half < 3.162278
+
+  // 3. FSRS DSR retrievability: R(0, S) = 1.0, R(S, S) = 0.9, monotonic decay
+  assert retrievability(0, 1.0) == 1.0
+  assert retrievability(0, 10.0) == 1.0
+  let r_at_s = retrievability(10, 10.0)
+  assert r_at_s > 0.899999999999 && r_at_s < 0.900000000001
+  assert retrievability(1, 1.0) > retrievability(7, 1.0)
+  assert retrievability(7, 1.0) > retrievability(30, 1.0)
+  assert retrievability(30, 1.0) > retrievability(365, 1.0)
+  assert retrievability(14, 5.0) > retrievability(14, 1.0)
+
+  // 4. Rank multiplier: exact 1.0 on fresh default facts, 0.0 relevance never lifted
+  assert rank_multiplier(1.0, 0.0) == 1.0
+  assert weighted_score(2.5, 1.0, 0.0) == 2.5
+  assert weighted_score(0.0, 1.0, 1.0) == 0.0
+  assert weighted_score(1.0, 1.0, 0.9) > weighted_score(1.0, 1.0, 0.0)
+
+  // 5. Spaced use: gap growth > cramming growth, confirmed > used, corrected drops stability
+  let cram1 = update_stability(1.0, 0, "used")?
+  let cram2 = update_stability(cram1, 0, "used")?
+  let spaced1 = update_stability(1.0, 10, "used")?
+  assert spaced1 > cram1
+  assert spaced1 > cram2
+  assert update_stability(1.0, 0, "confirmed")? > cram1
+  assert update_stability(1.0, 10, "confirmed")? > spaced1
+  let dropped = update_stability(4.0, 5, "corrected")?
+  assert dropped > 1.799999 && dropped < 1.800001
+  assert update_stability(0.6, 5, "corrected")? == 0.5
+  assert update_stability(3600.0, 30, "confirmed")? == 3650.0
+  let bad_out: Option<f64> = try update_stability(1.0, 1, "ignored")
+  assert bad_out.is_none()
+
+  // 6. Non-fading change notes stay at R = 1.0 after 365 active days
+  let note = store.Fact {
+    id: "01938a6e-7c2b-7f3d-9e41-2a5b6c7d8e9f",
+    mind: "scout", content: "Was: A\nNow: B\nBecause: C",
+    recorded_at: "2026-12-24T00:00:00Z", updated_at: "2026-12-24T00:00:00Z",
+    change_note: true,
+  }
+  assert effective_retrievability(note, 365, false, false) == 1.0
+}
+
+test "cue IDF ranking, relevance floor abstention, supersession filtering, and single-mechanism ablations" {
+  let stamp = "2026-12-24T00:00:00Z"
+  let recs: Vec<store.Fact> = [
+    store.Fact {
+      id: "00000001-7c2b-7f3d-9e41-2a5b6c7d8e9f", mind: "scout",
+      content: "deploy service checklist item", recorded_at: stamp.clone(), updated_at: stamp.clone(),
+      cues: store.Cues { where_at: ["mercury-vault"], topic: ["ops"] },
+    },
+    store.Fact {
+      id: "00000002-7c2b-7f3d-9e41-2a5b6c7d8e9f", mind: "scout",
+      content: "deploy service checklist item", recorded_at: stamp.clone(), updated_at: stamp.clone(),
+      cues: store.Cues { where_at: ["earth"], topic: ["ops"] },
+    },
+    store.Fact {
+      id: "00000003-7c2b-7f3d-9e41-2a5b6c7d8e9f", mind: "scout",
+      content: "deploy service checklist item", recorded_at: stamp.clone(), updated_at: stamp.clone(),
+      cues: store.Cues { where_at: ["earth"], topic: ["ops"] },
+    },
+    store.Fact {
+      id: "00000004-7c2b-7f3d-9e41-2a5b6c7d8e9f", mind: "scout",
+      content: "deploy service checklist item", recorded_at: stamp.clone(), updated_at: stamp.clone(),
+      cues: store.Cues { where_at: ["earth"], topic: ["ops"] },
+    },
+    store.Fact {
+      id: "00000005-7c2b-7f3d-9e41-2a5b6c7d8e9f", mind: "scout",
+      content: "deploy service uniquezebra", recorded_at: stamp.clone(), updated_at: stamp.clone(),
+      cues: store.Cues { where_at: ["earth"], topic: ["ops"] },
+    },
+    store.Fact {
+      id: "00000006-7c2b-7f3d-9e41-2a5b6c7d8e9f", mind: "scout",
+      content: "legacy uniquezebra obsolete", recorded_at: stamp.clone(), updated_at: stamp.clone(),
+      status: "superseded",
+    },
+  ]
+  let cached = store.build_cached_index("scout", [], recs)
+  let active_idx = index_from_cached_with_options(cached.clone(), SearchOptions {})
+  assert active_idx.records.len() == 5
+
+  // 1. Rare cue ("mercury-vault", df=1) outranks common cue ("ops", df=5)
+  let q_cues = store.Cues { where_at: ["mercury-vault"], topic: ["ops"] }
+  let cue_hits = active_idx.search_weighted("deploy", 100, q_cues, [], 0, SearchOptions {})
+  assert !cue_hits.is_empty() && cue_hits[0].id == "00000001-7c2b-7f3d-9e41-2a5b6c7d8e9f"
+
+  // 2. Irrelevant noise multi-term query ("deploy quantum sourdough") abstains via relevance floor
+  let noise = active_idx.search_weighted("deploy quantum sourdough", 100, store.Cues {}, [], 0, SearchOptions {})
+  assert noise.is_empty()
+  let noise_no_floor = active_idx.search_weighted("deploy quantum sourdough", 100, store.Cues {}, [], 0, SearchOptions { disable_floor: true })
+  assert noise_no_floor.len() == 5
+
+  // 3. Single-term genuine match still succeeds in N >= 5 corpus
+  let single = active_idx.search_weighted("uniquezebra", 100, store.Cues {}, [], 0, SearchOptions {})
+  assert single.len() == 1 && single[0].id == "00000005-7c2b-7f3d-9e41-2a5b6c7d8e9f"
+
+  // 4. Superseded record excluded by default and restored when include_superseded is true
+  let with_sup = index_from_cached_with_options(cached, SearchOptions { include_superseded: true })
+  let both = with_sup.search_weighted("uniquezebra", 100, store.Cues {}, [], 0, SearchOptions { include_superseded: true })
+  assert both.len() == 2
+}
+
+test "open MCP plans memory_supersede, memory_use, cues, and outcome_signals and enforces -32602 schemas" {
+  let mid = "01938a6e-7c2b-7f3d-9e41-2a5b6c7d8e9f"
+  let tools = mcp_route_line("{\"jsonrpc\":\"2.0\",\"id\":\"t3\",\"method\":\"tools/list\"}")
+  assert tools is .Respond { json } &&
+    json.contains("\"memory_supersede\"") &&
+    json.contains("\"memory_use\"") &&
+    json.contains("\"outcome_signals\"") &&
+    json.contains("\"cues\"")
+
+  let sup = mcp_route_line("{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_supersede\",\"arguments\":{\"id\":\"$mid\",\"content\":\"deploy on green CI\",\"reason\":\"tightened policy\",\"cues\":{\"where\":[\"prod-nas\"]},\"outcome_signals\":[\"correction\"]}}}")
+  assert sup is .CallTool { id_raw, method, path, body, anonymous } &&
+    id_raw == "20" && method == "POST" && path == "/v1/memories/$mid/supersede" && !anonymous &&
+    body.contains("\"reason\":\"tightened policy\"") &&
+    body.contains("\"where\":[\"prod-nas\"]") &&
+    body.contains("\"outcome_signals\":[\"correction\"]")
+
+  let use_call = mcp_route_line("{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_use\",\"arguments\":{\"id\":\"$mid\",\"outcome\":\"confirmed\"}}}")
+  assert use_call is .CallTool { id_raw, method, path, body, anonymous } &&
+    id_raw == "21" && method == "POST" && path == "/v1/memories/$mid/use" && !anonymous &&
+    body == "{\"outcome\":\"confirmed\"}"
+
+  let prime_cues = mcp_route_line("{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_prime\",\"arguments\":{\"text\":\"check nas\",\"cues\":{\"who\":[\"alice\"]}}}}")
+  assert prime_cues is .CallTool { method, path, body, .. } &&
+    method == "POST" && path == "/v1/prime" && body.contains("\"cues\":{\"who\":[\"alice\"]}")
+
+  let bad_phase3_calls: Vec<str> = [
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_use\",\"arguments\":{\"id\":\"$mid\",\"outcome\":\"bogus\"}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_use\",\"arguments\":{\"id\":\"$mid\",\"outcome\":\"used\",\"extra\":1}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_supersede\",\"arguments\":{\"id\":\"$mid\",\"content\":\"x\"}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_supersede\",\"arguments\":{\"id\":\"$mid\",\"content\":\"x\",\"reason\":\"\"}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_remember\",\"arguments\":{\"content\":\"x\",\"outcome_signals\":[\"CRITICAL\"]}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_remember\",\"arguments\":{\"content\":\"x\",\"cues\":{\"bad_key\":[\"a\"]}}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_edit\",\"arguments\":{\"id\":\"$mid\",\"cues\":{\"who\":[\"\"]}}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_edit\",\"arguments\":{\"id\":\"$mid\",\"salience\":0.9}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_prime\",\"arguments\":{\"text\":\"hi\",\"cues\":null}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_supersede\",\"arguments\":{\"id\":\"$mid\",\"content\":\"bye\",\"reason\":\"changed\",\"subject_ids\":[\"bad\"]}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_supersede\",\"arguments\":{\"id\":\"$mid\",\"content\":\"bye\",\"reason\":\"changed\",\"channel_id\":\"bad\"}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_supersede\",\"arguments\":{\"id\":\"$mid\",\"content\":\"bye\",\"reason\":\"changed\",\"valid_to\":\"bad\"}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_supersede\",\"arguments\":{\"id\":\"$mid\",\"content\":\"bye\",\"reason\":\"changed\",\"source_type\":\"\"}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_supersede\",\"arguments\":{\"id\":\"$mid\",\"content\":\"bye\",\"reason\":\"changed\",\"payload\":{\"x\":null}}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_remember\",\"arguments\":{\"content\":\"bye\",\"channel_id\":\"bad\"}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_remember\",\"arguments\":{\"content\":\"bye\",\"valid_to\":\"bad\"}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_remember\",\"arguments\":{\"content\":\"bye\",\"source_type\":\"R&D\"}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_remember\",\"arguments\":{\"content\":\"bye\",\"payload\":{\"x\":null}}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":19,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_edit\",\"arguments\":{\"id\":\"$mid\",\"channel_id\":\"bad\"}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_edit\",\"arguments\":{\"id\":\"$mid\",\"valid_to\":\"bad\"}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_edit\",\"arguments\":{\"id\":\"$mid\",\"payload\":{\"n\":9223372036854775808}}}}",
+  ]
+  for raw in bad_phase3_calls {
+    let act = mcp_route_line(raw)
+    assert act is .Respond { json } && json.contains("-32602")
+  }
+
+  // Max-length 256-char cue value works both raw and with field: prefix; 257-char value fails
+  let max_cue = std.text.repeat("x", 256)
+  let over_cue = std.text.repeat("x", 257)
+  let pc = store.Cues {}
+  let pa = Vec.new<str>()
+  assert parse_cue_query_param(max_cue, mut pc, mut pa)
+  assert parse_cue_query_param("where:$max_cue", mut pc, mut pa)
+  assert pc.where_at.len() == 1 && pc.where_at[0] == max_cue
+  assert !parse_cue_query_param(over_cue, mut pc, mut pa)
+  assert !parse_cue_query_param("where:$over_cue", mut pc, mut pa)
+  let recall_max = mcp_route_line("{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_recall\",\"arguments\":{\"cue\":[\"where:$max_cue\"]}}}")
+  assert recall_max is .CallTool { .. }
+
+  // Duplicate JSON object keys rejected recursively for POST /v1/prime
+  let dup_cur = std.json.Cursor.new(std.bytes.of_str("{\"event\":{\"text\":\"old\"},\"disable_mechanisms\":[\"supersession\"],\"disable_mechanisms\":[\"bogus\"]}"))
+  assert (try no_duplicate_keys(dup_cur, 0)).ok() == .Some(false)
+  let ok_cur = std.json.Cursor.new(std.bytes.of_str("{\"event\":{\"text\":\"old\"},\"disable_mechanisms\":[\"supersession\"]}"))
+  assert (try no_duplicate_keys(ok_cur, 0)).ok() == .Some(true)
+}

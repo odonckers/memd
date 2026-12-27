@@ -25,6 +25,7 @@ flowchart LR
     policy["access.json (0600)"]
     minds["minds/{agent}/*.md + forgotten/"]
     cache["cache/index/{agent}.idx (0600, rebuildable)"]
+    clocks["state/clocks/{agent}.json (0600, active-day clock)"]
     log["primings.jsonl (0600)"]
     sock["memory.sock (0600)"]
   end
@@ -38,6 +39,7 @@ flowchart LR
   daemon --> store
   offline --> store
   store --> minds
+  store --> clocks
   store --> log
 ```
 
@@ -52,9 +54,10 @@ flowchart TB
   subgraph storePkg["store/ (package store)"]
     owner["owner.blood<br/>Store linear handle, flock, path checks"]
     files["files.blood<br/>0600 reads, lossless dir scan, atomic save"]
-    markdown["markdown.blood<br/>7 memory kinds, full v1 TOML front matter + RFC3339 timestamps"]
-    ops["operations.blood<br/>remember_record, patch, read, pin, forget, export, import"]
-    indexCache["index_cache.blood<br/>rebuildable 0600 index cache, fingerprint, shared tokenizer"]
+    markdown["markdown.blood<br/>7 memory kinds, v1 + Phase 3A TOML front matter, wire codec"]
+    ops["operations.blood<br/>remember_record, patch, supersede, record_use, read, pin, forget, export, import"]
+    clock["clock.blood<br/>per-mind 0600 active-day clock (holiday-invariant)"]
+    indexCache["index_cache.blood<br/>rebuildable 0600 index cache v3 (BM25 + cue postings)"]
     decisions["decisions.blood<br/>primings.jsonl append, sync, torn-line recovery"]
     backup["backup.blood<br/>preflighted, streaming, staged offline backup and restore"]
   end
@@ -63,9 +66,10 @@ flowchart TB
     server["server.blood<br/>CLI dispatch, XDG-unified serve, Unix + opt-in TCP poll loop, pre-body auth"]
     paths["paths.blood<br/>XDG path discovery (UTF-8 strict)"]
     policyMod["policy.blood<br/>access.json parsing and grant checks"]
+    memoryModel["memory_model.blood<br/>pure FSRS DSR weights, spaced-use stability, outcome-only salience"]
     routes["routes.blood<br/>/v1/* routing and input validation"]
-    list["list.blood<br/>chronological and BM25 pagination"]
-    ranking["ranking.blood<br/>FTS5-compatible BM25 scoring and stopwords"]
+    list["list.blood<br/>chronological, BM25 + cue IDF pagination, and ablations"]
+    ranking["ranking.blood<br/>BM25 + IDF cue scoring, DSR rank multiplier, 0.35 relevance floor"]
     priming["priming.blood<br/>standing + cued assembly, standing_hash, context_hash"]
     socket["socket.blood<br/>3s receive deadline + separate 3s send deadline"]
     mcpProto["mcp_protocol.blood<br/>pure JSON-RPC 2.0, endpoint & credentials validation, HTTP reply parsing"]
@@ -83,16 +87,27 @@ The `store` package holds linear ownership (`pub linear struct Store`) of the lo
 
 `store/markdown.blood` supports all 7 typed memory kinds (`fact`, `episode`, `intent`, `skill`, `trait`, `narrative`, `belief`) in strict canonical TOML-front-matter Markdown (UTF-8, max 1 MiB, trailing newline):
 
-- **Plain agent-written facts** (`kind = "fact"`, `written_by = "agent"`, `source_type = "inferred"`, no extra metadata): exact legacy `+++` header order (`id`, `kind`, `recorded_at`, `written_by`, `source_type`, `pinned`, `subject_ids = []`), kept byte-for-byte compatible on disk and emitting `payload: {}` on the wire.
-- **Typed and metadata-rich records**: canonical `+++` front matter with `id`, `kind`, `recorded_at`, `written_by`, `source_type`, `pinned`, `subject_ids` (up to 50 UUIDs), optional `channel_id` (UUID), optional `valid_to` (RFC 3339), and optional `[payload]` table encoding strings, booleans, signed 64-bit integers, floats, arrays, and inline tables (rejecting `null` and integers outside `i64`).
+- **Plain agent-written facts** (`kind = "fact"`, `written_by = "agent"`, `source_type = "inferred"`, no extra metadata): exact legacy `+++` header order (`id`, `kind`, `recorded_at`, `written_by`, `source_type`, `pinned`, `subject_ids = []`) on `active_day == 0` (adding only `last_reviewed_day` on `active_day > 0` to anchor DSR retention), while always emitting the exact 13 v1 JSON keys (with `payload: {}`) on the wire across all active days unless `?include_weights=true` is passed or non-default Phase 3 metadata is set.
+- **Typed, metadata-rich, and Phase 3A weighted records**: canonical `+++` front matter with `id`, `kind`, `recorded_at`, `written_by`, `source_type`, `pinned`, `subject_ids` (up to 50 UUIDs), optional `channel_id` (UUID), optional `valid_to` (RFC 3339), optional Phase 3A human-memory fields (`status`, `salience`, `stability`, `last_reviewed_day`, `use_count`, `supersedes`, `superseded_by`, `change_reason`, `change_note`), optional `[cues]` table (`who`, `where`, `task`, `entities`, `topic` string arrays), and optional `[payload]` table encoding strings, booleans, signed 64-bit integers, floats, arrays, and inline tables (rejecting `null` and integers outside `i64`).
 - **Person-written notes** (`written_by = "person"`, `source_type = "user_stated"`): `+++` front matter with `kind`, `id`, `recorded_at`, and optional `pinned`, closing `+++`, and UTF-8 content.
 - **Minimal import notes** (`POST /v1/import`): `+++` front matter containing only `kind = "<kind>"` for any of the 7 valid kinds, assigned a deterministic RFC 9562 UUIDv5 ID from `botmemd:import/{agent}/{path}`.
 
 Arbitrary extra TOML keys, TOML comments, invalid kinds, mismatched IDs, invalid RFC 3339 timestamps, and invalid payloads are rejected. Damaged files are omitted from reads and cause mutations on that mind to fail closed (`500 internal`).
 
+## Human memory weights and Mechanisms 1–4
+
+`daemon/memory_model.blood` (pure, VM-tested) and `store/clock.blood` implement FSRS DSR retention, write-once outcome salience, and Mechanisms 1–4:
+
+- **Active-day clock**: `<XDG_STATE_HOME>/botd-mem/clocks/<agent>.json` (mode `0600`, atomic `.Synced` replace, `O_NOFOLLOW`, included in `memd backup` and `memd restore`) tracks `{active_days, last_calendar_day}` outside `minds/` so `minds/` stays 100% pure Markdown and idle holiday days with zero work never decay memories. `GET /v1/clock` and `POST /v1/clock/advance` expose and advance active days deterministically.
+- **Weights & ranking**: write-once `salience` ($\sigma \in [0, 1]$) is computed strictly from server-observed `outcome_signals` (`correction`, `high_stakes`, `surprise`, `confirmation`), never from content wording; initial stability is $S_0 = 10^\sigma \in [1, 10]$; retrievability is $R = (1 + \frac{19}{81} \cdot \frac{t}{S})^{-0.5}$ ($R = 1.0$ when $t = 0$, or for pinned records and non-fading `change_note` records); and final rank score is $\text{relevance} \times (0.6 + 0.4 R + 0.3 \sigma)$ (exact `1.0` multiplier on fresh default facts, and `0.0` whenever `relevance == 0.0`).
+- **Mechanism 1 (Supersession with change note)**: `POST /v1/memories/<id>/supersede` (and MCP `memory_supersede`) creates an active replacement record (`supersedes`, `change_reason`), writes a non-fading `Was / Now / Because` change note (`change_note = true`, merging cues from old and new), marks the old record `status = "superseded"` + `superseded_by` + `valid_to`, and drops superseded records from active `list` (unless `?include_superseded=true`) and always from `prime`.
+- **Mechanism 2 (IDF-weighted cue recall + relevance floor)**: structured `cues` (`who`, `where`, `task`, `entities`, `topic`) are indexed by IDF ($\ln(\frac{N - df + 0.5}{df + 0.5} + 1)$) so rare cues outrank common cues, and a `0.35` relevance floor (`N >= 5`) abstains (`[]`) on weak incidental multi-term or ubiquitous-cue noise while preserving genuine single-term and full-query matches. Single-mechanism ablations are supported via `disable_mechanisms` on `POST /v1/prime` and `?disable=` on `GET /v1/memories`.
+- **Mechanism 3 (Strength from spaced use)**: `POST /v1/memories/<id>/use` (and MCP `memory_use`) updates `stability`, `last_reviewed_day`, and `use_count` for `used`, `confirmed`, or `corrected` outcomes. Reading, listing, or priming never strengthens a memory.
+- **Mechanism 4 (Outcome-only salience)**: `POST /v1/memories` computes write-once `salience` from `outcome_signals` and rejects direct `salience` writes on `POST` or `PATCH`.
+
 ## Rebuildable local index cache
 
-`store/index_cache.blood` maintains one disposable, owner-only cache file per agent at `<XDG_CACHE_HOME>/botd-mem/index/<agent>.idx` (mode `0600`, written atomically with fsync). Each cache stores format magic/version (`MEMDIDX1`, version `2`), a SHA-256 integrity `digest`, a directory fingerprint (`name`, `mtime_sec`, `mtime_nsec`, `ctime_sec`, `ctime_nsec`, `size`, `ino` for every non-hidden `*.md` file), sorted `records`, and precomputed tokenization/BM25 postings (`lengths`, `total`, `postings`) using the shared `store.lexemes` tokenizer.
+`store/index_cache.blood` maintains one disposable, owner-only cache file per agent at `<XDG_CACHE_HOME>/botd-mem/index/<agent>.idx` (mode `0600`, written atomically with fsync). Each cache stores format magic/version (`MEMDIDX1`, version `3`), a SHA-256 integrity `digest` covering all v1 and Phase 3A fields plus postings, a directory fingerprint (`name`, `mtime_sec`, `mtime_nsec`, `ctime_sec`, `ctime_nsec`, `size`, `ino` for every non-hidden `*.md` file), sorted `records`, and precomputed BM25 and structured cue postings (`lengths`, `total`, `postings`, `cue_postings`) using the shared `store.lexemes` tokenizer.
 
 On reads (`list`, `prime`), `Store.load_index` validates the cache directory, `O_NOFOLLOW`, owner UID, `nlink == 1`, mode `0o100600`, magic/version, SHA-256 digest, and fingerprint. Any missing, stale, corrupt, symlinked, or wrong-mode cache fails safe and rebuilds transparently from `minds/<agent>/*.md`. Offline operators can rebuild and verify caches explicitly via `memd reindex [--agent <name>]` (which safely creates missing `0700` cache directories if absent, refusing symlinks).
 

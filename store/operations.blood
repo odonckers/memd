@@ -20,6 +20,10 @@ pub fn valid_source_type(text: str) -> bool {
   true
 }
 
+/// Target record is already marked `status = "superseded"`.
+@derive(Copy)
+pub struct AlreadySuperseded {}
+
 pub struct NewRecord {
   content: str,
   kind: str = "fact",
@@ -28,6 +32,10 @@ pub struct NewRecord {
   valid_to: Option<str> = .None,
   source_type: str = "inferred",
   payload: Map<str, std.json.Value> = Map.new(),
+  salience: f64 = 0.0,
+  stability: f64 = 1.0,
+  last_reviewed_day: u64 = 0,
+  cues: Cues = Cues {},
 }
 
 pub struct RecordPatch {
@@ -38,6 +46,30 @@ pub struct RecordPatch {
   valid_to: std.FieldPatch<str> = .Unchanged,
   source_type: Option<str> = .None,
   payload: Option<Map<str, std.json.Value>> = .None,
+  cues: Option<Cues> = .None,
+}
+
+pub struct SupersedeInput {
+  content: str,
+  reason: str,
+  kind: Option<str> = .None,
+  cues: Cues = Cues {},
+  salience: f64 = 0.0,
+  stability: f64 = 1.0,
+  active_day: u64 = 0,
+  channel_id: Option<str> = .None,
+  subject_ids: Vec<str> = [],
+  valid_to: Option<str> = .None,
+  source_type: str = "inferred",
+  payload: Map<str, std.json.Value> = Map.new(),
+}
+
+pub struct SupersedeResult {
+  id: str,
+  superseded_id: str,
+  change_note_id: str,
+  memory: Fact,
+  change_note: Fact,
 }
 
 fn normalize_uuid_opt(val: Option<str>) -> Option<str> fails { Invalid } {
@@ -80,6 +112,13 @@ fn save_verified(dir: str, id: str, agent: str, updated: str, rendered: str)
   save(dir, id, rendered)?
 }
 
+/// Preflight an agent mind directory before mutating auxiliary state (such as active-day clocks).
+pub fn Store.preflight_mind(db: Store, agent: str)
+    needs { std.os.Libc } fails { Invalid, std.os.Errno } {
+  let dir = db.mind(agent)?
+  let _ = mutation_entries(dir)?
+}
+
 /// Create a UUIDv7 record of any supported kind and return its canonical ID.
 pub fn Store.remember_record(db: Store, agent: str, move rec: NewRecord) -> str
     needs { std.os.Libc, std.sys.Clock, std.sys.Random } fails { Invalid, std.os.Errno } {
@@ -87,6 +126,9 @@ pub fn Store.remember_record(db: Store, agent: str, move rec: NewRecord) -> str
   if !valid_kind(rec.kind) { fail Invalid {} }
   if !valid_source_type(rec.source_type) { fail Invalid {} }
   if !valid_payload_map(rec.payload) { fail Invalid {} }
+  if !valid_cues(rec.cues) { fail Invalid {} }
+  if !std.f64.is_finite(rec.salience) || rec.salience < 0.0 || rec.salience > 1.0 { fail Invalid {} }
+  if !std.f64.is_finite(rec.stability) || rec.stability <= 0.0 || rec.stability > MAX_STABILITY { fail Invalid {} }
   let channel_id = normalize_uuid_opt(rec.channel_id)?
   let subject_ids = normalize_subjects(rec.subject_ids)?
   let valid_to = normalize_valid_to(rec.valid_to)?
@@ -100,6 +142,8 @@ pub fn Store.remember_record(db: Store, agent: str, move rec: NewRecord) -> str
     recorded_at: stamp.clone(), updated_at: stamp.clone(),
     kind: rec.kind, pinned: false, channel_id, subject_ids, valid_to,
     source_type: rec.source_type, written_by: "agent", payload: rec.payload,
+    status: "active", salience: rec.salience, stability: rec.stability,
+    last_reviewed_day: rec.last_reviewed_day, use_count: 0, cues: rec.cues,
   }
   let rendered = render_fact(fact, stamp, fact.content, false, true)?
   save_verified(dir, id, agent, stamp, rendered)?
@@ -126,6 +170,169 @@ pub fn Store.read(db: Store, agent: str, id: str) -> Fact
   if !present("$dir/$id.md")? { fail Missing {} }
   let .Some(row) = load(dir, agent, id)? else { fail Missing {} }
   row.fact
+}
+
+/// Inspect a record before patching, failing with Conflict on duplicates or Missing if absent.
+pub fn Store.preflight_record(db: Store, agent: str, id: str)
+    needs { std.os.Libc } fails { Invalid, Missing, Conflict, std.os.Errno } {
+  validate(id)?
+  let dir = db.mind(agent)?
+  if duplicate_id(dir, agent, id)? { fail Conflict {} }
+  if !present("$dir/$id.md")? { fail Missing {} }
+  let .Some(_) = load(dir, agent, id)? else { fail Invalid {} }
+}
+
+/// Inspect an active record before mutation, failing with Conflict on duplicates or AlreadySuperseded if superseded.
+pub fn Store.read_for_active_mutation(db: Store, agent: str, id: str) -> Fact
+    needs { std.os.Libc } fails { Invalid, Missing, Conflict, AlreadySuperseded, std.os.Errno } {
+  validate(id)?
+  let dir = db.mind(agent)?
+  if duplicate_id(dir, agent, id)? { fail Conflict {} }
+  if !present("$dir/$id.md")? { fail Missing {} }
+  let .Some(row) = load(dir, agent, id)? else { fail Invalid {} }
+  if row.fact.status == "superseded" { fail AlreadySuperseded {} }
+  row.fact
+}
+
+/// Supersede an active record with a replacement record and a non-fading "Was / Now / Because" change note.
+pub fn Store.supersede(db: Store, agent: str, id: str, move input: SupersedeInput) -> SupersedeResult
+    needs { std.os.Libc, std.sys.Clock, std.sys.Random }
+    fails { Invalid, Missing, Conflict, AlreadySuperseded, std.os.Errno } {
+  validate(id)?
+  if !valid_content(input.content) { fail Invalid {} }
+  if !valid_change_reason(input.reason) { fail Invalid {} }
+  if !valid_source_type(input.source_type) { fail Invalid {} }
+  if !valid_payload_map(input.payload) { fail Invalid {} }
+  if !valid_cues(input.cues) { fail Invalid {} }
+  if !std.f64.is_finite(input.salience) || input.salience < 0.0 || input.salience > 1.0 { fail Invalid {} }
+  if !std.f64.is_finite(input.stability) || input.stability <= 0.0 || input.stability > MAX_STABILITY { fail Invalid {} }
+  let dir = db.mind(agent)?
+  if duplicate_id(dir, agent, id)? { fail Conflict {} }
+  let old_path = "$dir/$id.md"
+  if !present(old_path)? { fail Missing {} }
+  let .Some(old_row) = load(dir, agent, id)? else { fail Invalid {} }
+  if old_row.fact.status == "superseded" { fail AlreadySuperseded {} }
+  let kind = input.kind ?? old_row.fact.kind.clone()
+  if !valid_kind(kind) { fail Invalid {} }
+  let channel_id = normalize_uuid_opt(input.channel_id)?
+  let subject_ids = normalize_subjects(input.subject_ids)?
+  let valid_to = normalize_valid_to(input.valid_to)?
+
+  let note_id = std.Uuid.v7()?.text()
+  let new_id = std.Uuid.v7()?.text()
+  if new_id == note_id || new_id == id || note_id == id { fail Invalid {} }
+  if present("$dir/$new_id.md")? || present("$dir/$note_id.md")? { fail Invalid {} }
+  let now_stamp = timestamp(std.time.wall_ns())
+
+  let new_fact = Fact {
+    id: new_id.clone(), mind: agent.clone(), content: input.content.clone(),
+    recorded_at: now_stamp.clone(), updated_at: now_stamp.clone(),
+    kind, pinned: false, channel_id: channel_id.clone(),
+    subject_ids: subject_ids.clone(), valid_to,
+    source_type: input.source_type.clone(), written_by: "agent", payload: input.payload,
+    status: "active", salience: input.salience, stability: input.stability,
+    last_reviewed_day: input.active_day, use_count: 0,
+    cues: input.cues.clone(), supersedes: .Some(id.clone()),
+    superseded_by: .None, change_reason: .Some(input.reason.clone()),
+    change_note: false,
+  }
+  let note_content = "Was: ${old_row.fact.content}\nNow: ${input.content}\nBecause: ${input.reason}"
+  let merged_cues = merge_cues(old_row.fact.cues, input.cues)
+  let note_fact = Fact {
+    id: note_id.clone(), mind: agent.clone(), content: note_content,
+    recorded_at: now_stamp.clone(), updated_at: now_stamp.clone(),
+    kind: "fact", pinned: false, channel_id, subject_ids, valid_to: .None,
+    source_type: input.source_type, written_by: "agent", payload: Map.new(),
+    status: "active", salience: input.salience, stability: input.stability,
+    last_reviewed_day: input.active_day, use_count: 0,
+    cues: merged_cues, supersedes: .Some(id.clone()),
+    superseded_by: .None, change_reason: .Some(input.reason.clone()),
+    change_note: true,
+  }
+  let old_updated = old_row.fact.clone()
+  old_updated.status = "superseded"
+  old_updated.superseded_by = .Some(new_id.clone())
+  old_updated.valid_to = .Some(now_stamp.clone())
+
+  let new_rendered = render_fact(new_fact, now_stamp, new_fact.content, false, true)?
+  let note_rendered = render_fact(note_fact, now_stamp, note_fact.content, false, true)?
+  let old_rendered = render_fact_with_stamps(old_updated, old_row.stamp, .Some(now_stamp.clone()), old_updated.content, old_updated.pinned, old_row.explicit_pin)?
+  if new_rendered.len() > MAX_MARKDOWN_BYTES || note_rendered.len() > MAX_MARKDOWN_BYTES || old_rendered.len() > MAX_MARKDOWN_BYTES {
+    fail Invalid {}
+  }
+  let chk_new: Option<StoredFact> = try parse_fact(new_rendered, new_id, agent, now_stamp)
+  let chk_note: Option<StoredFact> = try parse_fact(note_rendered, note_id, agent, now_stamp)
+  let chk_old: Option<StoredFact> = try parse_fact(old_rendered, id, agent, now_stamp)
+  if chk_new.is_none() || chk_note.is_none() || chk_old.is_none() { fail Invalid {} }
+
+  save(dir, new_id, new_rendered)?
+  try {
+    save(dir, note_id, note_rendered)?
+  } catch {
+    std.os.Errno { code } => {
+      std.os.unlink_quiet("$dir/$note_id.md")
+      std.os.unlink_quiet("$dir/$new_id.md")
+      let _ = try std.os.sync_dir(dir)
+      fail std.os.Errno { code }
+    },
+    Invalid {} => {
+      std.os.unlink_quiet("$dir/$note_id.md")
+      std.os.unlink_quiet("$dir/$new_id.md")
+      let _ = try std.os.sync_dir(dir)
+      fail Invalid {}
+    },
+  }
+  try {
+    save(dir, id, old_rendered)?
+  } catch {
+    std.os.Errno { code } => {
+      std.os.unlink_quiet("$dir/$note_id.md")
+      std.os.unlink_quiet("$dir/$new_id.md")
+      let _ = try std.os.sync_dir(dir)
+      fail std.os.Errno { code }
+    },
+    Invalid {} => {
+      std.os.unlink_quiet("$dir/$note_id.md")
+      std.os.unlink_quiet("$dir/$new_id.md")
+      let _ = try std.os.sync_dir(dir)
+      fail Invalid {}
+    },
+  }
+  std.os.sync_dir(dir)?
+
+  let .Some(saved_new) = load(dir, agent, new_id)? else { fail Invalid {} }
+  let .Some(saved_note) = load(dir, agent, note_id)? else { fail Invalid {} }
+  SupersedeResult {
+    id: new_id,
+    superseded_id: id.clone(),
+    change_note_id: note_id,
+    memory: saved_new.fact,
+    change_note: saved_note.fact,
+  }
+}
+
+/// Update stability, last_reviewed_day, and use_count on an active record after spaced use.
+pub fn Store.record_use(db: Store, agent: str, id: str, next_stability: f64, active_day: u64) -> Fact
+    needs { std.os.Libc } fails { Invalid, Missing, Conflict, AlreadySuperseded, std.os.Errno } {
+  validate(id)?
+  if !std.f64.is_finite(next_stability) || next_stability <= 0.0 || next_stability > MAX_STABILITY {
+    fail Invalid {}
+  }
+  let dir = db.mind(agent)?
+  if duplicate_id(dir, agent, id)? { fail Conflict {} }
+  if !present("$dir/$id.md")? { fail Missing {} }
+  let .Some(row) = load(dir, agent, id)? else { fail Invalid {} }
+  if row.fact.status == "superseded" { fail AlreadySuperseded {} }
+  let updated = row.fact.clone()
+  updated.stability = next_stability
+  updated.last_reviewed_day = active_day
+  if updated.use_count < MAX_U64 {
+    updated.use_count = updated.use_count + 1
+  }
+  let rendered = render_fact_with_stamps(updated, row.stamp, row.valid_to_stamp, updated.content, updated.pinned, row.explicit_pin)?
+  save_verified(dir, id, agent, row.fact.updated_at, rendered)?
+  let .Some(saved) = load(dir, agent, id)? else { fail Invalid {} }
+  saved.fact
 }
 
 enum Change { Patch { patch: RecordPatch }, Pin { value: bool }, Forget }
@@ -188,6 +395,10 @@ fn Store.change(db: Store, agent: str, id: str, change: Change) -> Fact
       if patch.payload is .Some(pl) {
         if !valid_payload_map(pl) { fail Invalid {} }
         updated.payload = pl.clone()
+      }
+      if patch.cues is .Some(cu) {
+        if !valid_cues(cu) { fail Invalid {} }
+        updated.cues = cu.clone()
       }
       let rendered = render_fact_with_stamps(updated, row.stamp, next_valid_to_stamp, updated.content, updated.pinned, row.explicit_pin)?
       save_verified(dir, id, agent, row.fact.updated_at, rendered)?
@@ -254,9 +465,22 @@ pub fn import_id(agent: str, path: str) -> str fails { std.Malformed } {
   "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"
 }
 
-struct Incoming { id: str, text: str, note_kind: Option<str> = .None, note: Option<str> = .None }
+struct Incoming {
+  doc_idx: u64 = 0,
+  path: str = "",
+  id: str,
+  text: str,
+  status: str = "active",
+  superseded_by: Option<str> = .None,
+  salience: f64 = 0.0,
+  note_kind: Option<str> = .None,
+  note: Option<str> = .None,
+  refusal: Option<str> = .None,
+}
 
-fn parse_incoming(doc: ExportDoc, agent: str, now: str) -> Incoming fails { Invalid, std.Malformed } {
+struct IndexedRefusal { idx: u64, item: ImportRefusal }
+
+fn parse_incoming(doc: ExportDoc, doc_idx: u64, agent: str, now: str) -> Incoming fails { Invalid, std.Malformed } {
   let kinds: Vec<str> = ["fact", "episode", "intent", "skill", "trait", "narrative", "belief"]
   for k in kinds {
     let prefix = "+++\nkind = \"$k\"\n+++\n"
@@ -266,11 +490,26 @@ fn parse_incoming(doc: ExportDoc, agent: str, now: str) -> Incoming fails { Inva
       if end > prefix.len() && doc.content.ends_with("\n") { end = end - 1 }
       let content = doc.content[prefix.len()..end].clone()
       let text = note_markdown_kind(k, id, now, content, false, false)
-      return Incoming { id: id.clone(), text: text.clone(), note_kind: .Some(k.clone()), note: .Some(content.clone()) }
+      return Incoming {
+        doc_idx,
+        path: doc.path.clone(),
+        id: id.clone(),
+        text: text.clone(),
+        note_kind: .Some(k.clone()),
+        note: .Some(content.clone()),
+      }
     }
   }
   let row = declared_fact(doc.content, agent)?
-  Incoming { id: row.fact.id.clone(), text: row.render(row.fact.content, row.fact.pinned) }
+  Incoming {
+    doc_idx,
+    path: doc.path.clone(),
+    id: row.fact.id.clone(),
+    text: row.render(row.fact.content, row.fact.pinned),
+    status: row.fact.status.clone(),
+    superseded_by: row.fact.superseded_by.clone(),
+    salience: row.fact.salience,
+  }
 }
 
 /// Export all readable active records in filename order.
@@ -295,24 +534,34 @@ pub fn Store.import_mind(db: Store, agent: str, docs: Vec<ExportDoc>) -> ImportR
     fails { std.os.Errno, Invalid, ImportConflict, std.sys.IoError } {
   let dir = db.mind(agent)?
   let now = note_time(timestamp(std.time.wall_ns()))
-  let refused = Vec.new<ImportRefusal>()
+  let indexed_refusals = Vec.new<IndexedRefusal>()
   let accepted = Vec.new<Incoming>()
   let positions = Map.new<str, u64>()
-  for doc in docs {
+  for doc_idx in 0..docs.len() {
+    let doc = docs[doc_idx]
     if !relative_md(doc.path) {
-      refused.push(ImportRefusal { path: doc.path.clone(), message: "The path is not a relative path to a .md file." })
+      indexed_refusals.push(IndexedRefusal {
+        idx: doc_idx,
+        item: ImportRefusal { path: doc.path.clone(), message: "The path is not a relative path to a .md file." },
+      })
       continue
     }
-    let parsed: Option<Incoming> = try parse_incoming(doc, agent, now)
+    let parsed: Option<Incoming> = try parse_incoming(doc, doc_idx, agent, now)
     let .Some(row) = parsed else {
       let message = if !doc.content.starts_with("+++\n") && !doc.content.starts_with("+++\r\n") {
         "The file does not start with a +++ line."
       } else { "Only canonical fact Markdown is supported." }
-      refused.push(ImportRefusal { path: doc.path.clone(), message })
+      indexed_refusals.push(IndexedRefusal {
+        idx: doc_idx,
+        item: ImportRefusal { path: doc.path.clone(), message },
+      })
       continue
     }
     if row.text.len() > MAX_MARKDOWN_BYTES {
-      refused.push(ImportRefusal { path: doc.path.clone(), message: "The stored file would exceed 1 MiB." })
+      indexed_refusals.push(IndexedRefusal {
+        idx: doc_idx,
+        item: ImportRefusal { path: doc.path.clone(), message: "The stored file would exceed 1 MiB." },
+      })
       continue
     }
     if positions.contains(row.id) {
@@ -331,6 +580,15 @@ pub fn Store.import_mind(db: Store, agent: str, docs: Vec<ExportDoc>) -> ImportR
       if entry.name != "$id.md" { fail Invalid {} }
       let .Some(existing) = load(dir, agent, id)? else { fail Invalid {} }
       let .Some(i) = positions.lookup(id) else { continue }
+      if existing.fact.status == "superseded" &&
+          (accepted[i].status != "superseded" || accepted[i].superseded_by != existing.fact.superseded_by) {
+        accepted[i].refusal = .Some("Superseded records cannot be reactivated or re-linked on import.")
+        continue
+      }
+      if accepted[i].salience != existing.fact.salience {
+        accepted[i].refusal = .Some("Write-once salience cannot be modified on import.")
+        continue
+      }
       if accepted[i].note is .Some(content) {
         let kind = accepted[i].note_kind ?? "fact"
         accepted[i].text = note_markdown_kind(kind, id, existing.stamp, content, false, false)
@@ -340,8 +598,26 @@ pub fn Store.import_mind(db: Store, agent: str, docs: Vec<ExportDoc>) -> ImportR
       }
     }
   }
+  let imported: u64 = 0
   for row in accepted {
-    if !unchanged.contains(row.id) { save(dir, row.id, row.text)? }
+    if row.refusal is .Some(msg) {
+      indexed_refusals.push(IndexedRefusal {
+        idx: row.doc_idx,
+        item: ImportRefusal { path: row.path.clone(), message: msg.clone() },
+      })
+    } else {
+      if !unchanged.contains(row.id) { save(dir, row.id, row.text)? }
+      imported = imported + 1
+    }
   }
-  ImportResult { imported: accepted.len(), refused }
+  indexed_refusals.sort_by(|a, b| {
+    if a.idx < b.idx { .Less }
+    else if a.idx > b.idx { .Greater }
+    else { .Equal }
+  })
+  let refused = Vec.new<ImportRefusal>()
+  for r in move indexed_refusals {
+    refused.push(move r.item)
+  }
+  ImportResult { imported, refused }
 }

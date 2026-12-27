@@ -5,8 +5,8 @@ Open MCP lets any Model Context Protocol client (such as Claude, OpenCode, or an
 ## Sub-features
 
 - `mcp-handshake` negotiates `initialize` (`2025-06-18`, `2025-03-26`, or `2024-11-05`), ignores `notifications/initialized`, and answers `ping`.
-- `mcp-discovery` advertises all eight `memory_*` tools via `tools/list` and `memd://capabilities` via `resources/list` and `resources/read`.
-- `mcp-crud-and-prime` invokes `memory_remember`, `memory_read`, `memory_edit`, `memory_pin`, `memory_recall`, `memory_prime`, and `memory_forget` through the live daemon socket.
+- `mcp-discovery` advertises all ten `memory_*` tools (`memory_capabilities`, `memory_remember`, `memory_read`, `memory_edit`, `memory_pin`, `memory_forget`, `memory_recall`, `memory_prime`, `memory_supersede`, `memory_use`) via `tools/list` and `memd://capabilities` via `resources/list` and `resources/read`.
+- `mcp-crud-and-prime` invokes `memory_remember`, `memory_read`, `memory_edit`, `memory_pin`, `memory_recall`, `memory_prime`, `memory_supersede`, `memory_use`, and `memory_forget` through the live daemon socket.
 - `mcp-credentials-file` authenticates with a `0600` `BOTD_MEM_SOCKET_CREDENTIALS` file and rejects lax permissions.
 - `mcp-live-revocation` returns `isError: true` and preserves disk files when grants are revoked in `access.json`.
 
@@ -22,7 +22,7 @@ Preconditions:
 
 - **Handshake and discovery.** Run:
   `.claude/skills/verify/helpers/ctl.sh mcp --run-id "$RUN_ID" '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}' '{"jsonrpc":"2.0","method":"notifications/initialized"}' '{"jsonrpc":"2.0","id":2,"method":"ping"}' '{"jsonrpc":"2.0","id":3,"method":"tools/list"}' '{"jsonrpc":"2.0","id":4,"method":"resources/list"}' '{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"memd://capabilities"}}'`.
-  Stdout returns five JSON-RPC replies (IDs `1`, `2`, `3`, `4`, `5`, with no reply for the notification), `serverInfo.name` is `"memd"`, `tools/list` contains all eight `memory_*` tools, `resources/list` lists `memd://capabilities`, and `resources/read` returns the daemon capabilities JSON inside `result.contents[0].text`.
+  Stdout returns five JSON-RPC replies (IDs `1`, `2`, `3`, `4`, `5`, with no reply for the notification), `serverInfo.name` is `"memd"`, `tools/list` contains all ten `memory_*` tools, `resources/list` lists `memd://capabilities`, and `resources/read` returns the daemon capabilities JSON inside `result.contents[0].text`.
 - **Remember via MCP.** Run:
   `.claude/skills/verify/helpers/ctl.sh mcp --run-id "$RUN_ID" '{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"memory_remember","arguments":{"content":"MCP smoke verification fact."}}}'`.
   Reply has `result.isError: false` and a UUIDv7 `id` inside `result.content[0].text`. Save it as `$MCP_ID`.
