@@ -133,6 +133,12 @@ bash tests/verify.sh
 
 Set `MEMLIB_CLIENT` to the absolute path of a built `memlib` client executable to also replay the pinned exchange corpus through the client SDK.
 
+## Offline memory evaluations
+
+Run `python3 evals/run_evals.py /path/to/memd` with Python 3.10+ to generate `eval-results/report.md` and `report.json`. Add `--require-ship` to fail the command when a mechanism misses its comparison threshold or isolation checks fail.
+
+The [evaluation guide](docs/evaluations.md) explains the eight read-time ablations, three capped `MEMORY.md` strategies, paired bootstrap intervals, and crossover at 50, 200, 500 and 1,000 writes. Scores measure retrieval on synthetic tasks, not answer quality.
+
 ## Container & NAS deployment
 
 Build the reproducible multi-arch container image (`linux/arm64` and `linux/amd64`, verifying SHA-256 digests of Blood `0.0.22`):
