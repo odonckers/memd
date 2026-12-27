@@ -43,3 +43,181 @@ test "backup path overlap rejects equal, child, and ancestor paths without false
   assert !paths_overlap("/a/minds2", "/a/minds")
   assert !paths_overlap("/a/backup", "/a/minds")
 }
+
+test "all seven kinds and full v1 metadata round trip canonical TOML losslessly" {
+  let id = "01938a6e-7c2b-7f3d-9e41-2a5b6c7d8e9f"
+  let ch = "01938a6e-7c2b-7f3d-9e41-000000000001"
+  let s1 = "01938a6e-7c2b-7f3d-9e41-000000000002"
+  let s2 = "01938a6e-7c2b-7f3d-9e41-000000000003"
+  let stamp = "2026-12-24T00:00:00Z"
+  let vt = "2027-01-15T12:30:00Z"
+  let kinds: Vec<str> = ["fact", "episode", "intent", "skill", "trait", "narrative", "belief"]
+  for k in kinds {
+    assert valid_kind(k)
+    let fact = Fact {
+      id: id.clone(), mind: "scout", content: "hello $k",
+      recorded_at: stamp.clone(), updated_at: stamp.clone(),
+      kind: k.clone(), pinned: false, source_type: "inferred", written_by: "agent",
+    }
+    let text = render_fact(fact, stamp, fact.content, false, true)?
+    let parsed = declared_fact(text, "scout")?
+    assert parsed.fact.kind == k
+    assert parsed.fact.content == "hello $k"
+    assert parsed.fact.id == id
+  }
+  assert !valid_kind("unknown")
+  // Plain agent fact remains byte-for-byte identical to legacy markdown()
+  let plain = Fact {
+    id: id.clone(), mind: "scout", content: "plain fact",
+    recorded_at: stamp.clone(), updated_at: stamp.clone(),
+  }
+  assert render_fact(plain, stamp, "plain fact", false, true)? == markdown(id, stamp, "plain fact", false)
+  // Full metadata + nested payload
+  let arr_items = std.buf.new<std.json.Value>()
+  std.buf.push(mut arr_items, .Str { value: "a" })
+  std.buf.push(mut arr_items, .Number { value: std.json.Number { text: "42" } })
+  let obj_keys = std.buf.new<str>()
+  let obj_vals = std.buf.new<std.json.Value>()
+  std.buf.push(mut obj_keys, "ok")
+  std.buf.push(mut obj_vals, .Bool { value: true })
+  let payload = Map.new<str, std.json.Value>()
+  payload.insert("label", .Str { value: "line1\n\"quoted\"" })
+  payload.insert("flag", .Bool { value: true })
+  payload.insert("count", .Number { value: std.json.Number { text: "-7" } })
+  payload.insert("ratio", .Number { value: std.json.Number { text: "3.5" } })
+  payload.insert("items", .List { items: move arr_items })
+  payload.insert("nested", .Object { keys: move obj_keys, values: move obj_vals })
+  let full = Fact {
+    id: id.clone(), mind: "scout", content: "ship phase 1",
+    recorded_at: stamp.clone(), updated_at: stamp.clone(),
+    kind: "intent", pinned: true, channel_id: .Some(ch.clone()),
+    subject_ids: [s1.clone(), s2.clone()], valid_to: .Some(vt.clone()),
+    source_type: "user_stated", written_by: "agent", payload,
+  }
+  let rendered = render_fact(full, stamp, full.content, true, true)?
+  let reparsed = parse_fact(rendered, id, "scout", stamp)?
+  assert reparsed.fact.kind == "intent"
+  assert reparsed.fact.pinned
+  assert reparsed.fact.channel_id == .Some(ch)
+  assert reparsed.fact.subject_ids.len() == 2
+  assert reparsed.fact.valid_to == .Some(vt)
+  assert reparsed.fact.source_type == "user_stated"
+  assert reparsed.fact.payload.lookup("label") == .Some(.Str { value: "line1\n\"quoted\"" })
+  assert reparsed.fact.payload.lookup("flag") == .Some(.Bool { value: true })
+  assert reparsed.fact.payload.lookup("count") == .Some(.Number { value: std.json.Number { text: "-7" } })
+  assert reparsed.fact.payload.lookup("ratio") == .Some(.Number { value: std.json.Number { text: "3.5" } })
+  assert reparsed.render(reparsed.fact.content, true) == rendered
+  // Invalid cases rejected
+  let bad_kind: Option<StoredFact> = try parse_fact("+++\nid = \"$id\"\nkind = \"bogus\"\nrecorded_at = $stamp\nwritten_by = \"agent\"\nsource_type = \"inferred\"\npinned = false\nsubject_ids = []\n+++\nbody\n", id, "scout", stamp)
+  assert bad_kind.is_none()
+  let bad_null: Option<StoredFact> = try parse_fact("+++\nid = \"$id\"\nkind = \"fact\"\nrecorded_at = $stamp\nwritten_by = \"agent\"\nsource_type = \"inferred\"\npinned = false\nsubject_ids = []\n[payload]\na = null\n+++\nbody\n", id, "scout", stamp)
+  assert bad_null.is_none()
+  let bad_big_int: Option<StoredFact> = try parse_fact("+++\nid = \"$id\"\nkind = \"fact\"\nrecorded_at = $stamp\nwritten_by = \"agent\"\nsource_type = \"inferred\"\npinned = false\nsubject_ids = []\n[payload]\nbig = 9223372036854775808\n+++\nbody\n", id, "scout", stamp)
+  assert bad_big_int.is_none()
+}
+
+test "index cache fingerprint, codec round-trip, and corruption rejection" {
+  let fp1: Vec<FileStamp> = [FileStamp { name: "a.md", mtime_sec: 100, mtime_nsec: 5, ctime_sec: 200, ctime_nsec: 9, size: 42, ino: 7 }]
+  let fp2: Vec<FileStamp> = [FileStamp { name: "a.md", mtime_sec: 100, mtime_nsec: 6, ctime_sec: 200, ctime_nsec: 9, size: 42, ino: 7 }]
+  let fp3: Vec<FileStamp> = [FileStamp { name: "a.md", mtime_sec: 100, mtime_nsec: 5, ctime_sec: 200, ctime_nsec: 10, size: 42, ino: 7 }]
+  assert fingerprint_matches(fp1, fp1.clone())
+  assert !fingerprint_matches(fp1, fp2)
+  assert !fingerprint_matches(fp1, fp3)
+  let rec = Fact {
+    id: "01938a6e-7c2b-7f3d-9e41-2a5b6c7d8e9f", mind: "scout",
+    content: "orchard apples harvest", recorded_at: "2026-12-24T00:00:00Z",
+    updated_at: "2026-12-24T00:00:00Z", kind: "episode",
+  }
+  let cache = build_cached_index("scout", fp1.clone(), [rec])
+  assert cache.total == 3
+  assert cache.digest.len() == 64
+  assert cache.postings.lookup("orchard").is_some()
+  let encoded = encode_cache(cache)
+  let decoded = decode_cache(encoded, "scout")
+  assert decoded is .Some(c) && c.records.len() == 1 && c.records[0].kind == "episode" && c.total == 3
+  assert decode_cache(encoded, "other").is_none()
+  assert decode_cache("{corrupt", "scout").is_none()
+  assert decode_cache(encoded.replace("MEMDIDX1", "BADMAGIC"), "scout").is_none()
+  assert decode_cache(encoded.replace("\"version\":2", "\"version\":1"), "scout").is_none()
+  assert decode_cache(encoded.replace("orchard apples harvest", "orchard apples harvesT"), "scout").is_none()
+  assert decode_cache(encoded.replace("\"frequency\":1", "\"frequency\":2"), "scout").is_none()
+}
+
+fn make_nested_list(n: u64) -> std.json.Value {
+  let v: std.json.Value = .Number { value: std.json.Number { text: "1" } }
+  for _ in 0..n {
+    let b = std.buf.new<std.json.Value>()
+    std.buf.push(mut b, move v)
+    v = .List { items: move b }
+  }
+  v
+}
+
+test "UTF-8 payloads, nesting depth, duplicate keys, source_type, and TOML numbers validate strictly" {
+  let id = "01938a6e-7c2b-7f3d-9e41-2a5b6c7d8e9f"
+  let stamp = "2026-12-24T00:00:00Z"
+
+  // 1. Multi-byte UTF-8 keys and values round-trip toml_quote and parse_fact cleanly
+  let uni_payload = Map.new<str, std.json.Value>()
+  uni_payload.insert("café 😁", .Str { value: "résumé, 💕, 日本語\n\t\u{0000}\u{007f}" })
+  let uni_fact = Fact {
+    id: id.clone(), mind: "scout", content: "unicode café 日本語",
+    recorded_at: stamp.clone(), updated_at: stamp.clone(),
+    kind: "fact", payload: uni_payload,
+  }
+  let uni_md = render_fact(uni_fact, stamp, uni_fact.content, false, true)?
+  let uni_parsed = parse_fact(uni_md, id, "scout", stamp)?
+  assert uni_parsed.fact.payload.lookup("café 😁") == .Some(.Str { value: "résumé, 💕, 日本語\n\t\u{0000}\u{007f}" })
+
+  // 2. Consistent max payload depth (MAX_PAYLOAD_DEPTH = 32 containers allowed, 33 rejected)
+  let v16 = make_nested_list(16)
+  assert valid_payload_value(v16)
+  assert valid_payload_value_at(make_nested_list(4), 28)
+  assert !valid_payload_value_at(make_nested_list(5), 28)
+  assert (try encode_toml_value_at(make_nested_list(4), 28)).is_ok()
+  assert (try encode_toml_value_at(make_nested_list(5), 28)).is_err()
+  let p16 = Map.new<str, std.json.Value>()
+  p16.insert("item", move v16)
+  let md16 = render_fact(Fact {
+    id: id.clone(), mind: "scout", content: "depth16",
+    recorded_at: stamp.clone(), updated_at: stamp.clone(), payload: p16,
+  }, stamp, "depth16", false, true)?
+  let parsed16: Option<StoredFact> = try parse_fact(md16, id, "scout", stamp)
+  assert parsed16.is_some()
+
+  let open33 = std.text.repeat("[", 33)
+  let close33 = std.text.repeat("]", 33)
+  let doc33 = "+++\nid = \"$id\"\nkind = \"fact\"\nrecorded_at = $stamp\nwritten_by = \"agent\"\nsource_type = \"inferred\"\npinned = false\nsubject_ids = []\n[payload]\nitem = ${open33}1${close33}\n+++\ndepth33\n"
+  let parsed33: Option<StoredFact> = try parse_fact(doc33, id, "scout", stamp)
+  assert parsed33.is_none()
+
+  // 3. Duplicate keys inside nested payload Object rejected
+  let dup_keys = std.buf.new<str>()
+  let dup_vals = std.buf.new<std.json.Value>()
+  std.buf.push(mut dup_keys, "n")
+  std.buf.push(mut dup_keys, "n")
+  std.buf.push(mut dup_vals, .Number { value: std.json.Number { text: "0" } })
+  std.buf.push(mut dup_vals, .Number { value: std.json.Number { text: "1" } })
+  let dup_obj: std.json.Value = .Object { keys: move dup_keys, values: move dup_vals }
+  assert !valid_payload_value(dup_obj)
+
+  // 4. Unsafe source_type rejected in parse_fact and render_fact
+  let bad_src_doc = "+++\nid = \"$id\"\nkind = \"intent\"\nrecorded_at = $stamp\nwritten_by = \"agent\"\nsource_type = \"R&D\"\npinned = false\nsubject_ids = []\n+++\norchard\n"
+  let bad_src_res: Option<StoredFact> = try parse_fact(bad_src_doc, id, "scout", stamp)
+  assert bad_src_res.is_none()
+
+  // 5. Strict TOML numeric tokens: valid numbers encode as JSON numbers (never null), invalid ones rejected
+  let ok_nums: Vec<str> = ["+1", "+2.5", "1e-2", "-9223372036854775808", "9223372036854775807"]
+  for n in ok_nums {
+    let doc = "+++\nid = \"$id\"\nkind = \"intent\"\nrecorded_at = $stamp\nwritten_by = \"agent\"\nsource_type = \"inferred\"\npinned = false\nsubject_ids = []\n[payload]\nx = $n\n+++\norchard\n"
+    let row = parse_fact(doc, id, "scout", stamp)?
+    let json_text = std.json.encode(row.fact)
+    assert !json_text.contains("\"x\":null")
+  }
+  let bad_nums: Vec<str> = ["01", ".5", "1.", "+-1", "+01", "1e999", "inf", "nan", "9223372036854775808"]
+  for n in bad_nums {
+    let doc = "+++\nid = \"$id\"\nkind = \"intent\"\nrecorded_at = $stamp\nwritten_by = \"agent\"\nsource_type = \"inferred\"\npinned = false\nsubject_ids = []\n[payload]\nx = $n\n+++\norchard\n"
+    let bad_num_res: Option<StoredFact> = try parse_fact(doc, id, "scout", stamp)
+    assert bad_num_res.is_none()
+  }
+}

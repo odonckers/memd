@@ -1,12 +1,25 @@
 namespace store
 
+pub const MAX_PAYLOAD_DEPTH: u64 = 32
+
+pub fn valid_kind(kind: str) -> bool {
+  kind == "fact" || kind == "episode" || kind == "intent" || kind == "skill" ||
+    kind == "trait" || kind == "narrative" || kind == "belief"
+}
+
 /// A stored fact with UTC timestamps and its original attribution.
 @derive(std.Json)
 pub struct Fact {
   id: str, mind: str, content: str, recorded_at: str, updated_at: str,
   kind: str = "fact", pinned: bool = false, channel_id: Option<str> = .None,
   subject_ids: Vec<str> = [], valid_to: Option<str> = .None,
-  source_type: str = "inferred", written_by: str = "agent", payload: Map<str, str> = Map.new(),
+  source_type: str = "inferred", written_by: str = "agent",
+  payload: Map<str, std.json.Value> = Map.new(),
+}
+
+fn Fact.has_extra_metadata(f: Fact) -> bool {
+  f.kind != "fact" || f.channel_id.is_some() || !f.subject_ids.is_empty() ||
+    f.valid_to.is_some() || !f.payload.is_empty()
 }
 
 pub fn markdown(id: str, recorded: str, content: str, pinned: bool) -> str {
@@ -15,45 +28,654 @@ pub fn markdown(id: str, recorded: str, content: str, pinned: bool) -> str {
   "$header$content\n"
 }
 
-/// A fact with its original timestamp spelling and pin representation.
-pub struct StoredFact { fact: Fact, recorded: std.time.Timestamp, stamp: str, explicit_pin: bool = true }
+/// A fact with its original timestamp spellings and pin representation.
+pub struct StoredFact {
+  fact: Fact,
+  recorded: std.time.Timestamp,
+  stamp: str,
+  explicit_pin: bool = true,
+  valid_to_stamp: Option<str> = .None,
+}
 
 pub fn note_markdown(id: str, recorded: str, content: str, pinned: bool, explicit_pin: bool) -> str {
   let pin = if explicit_pin { "pinned = $pinned\n" } else { "" }
   "+++\nkind = \"fact\"\nid = \"$id\"\nrecorded_at = $recorded\n${pin}+++\n$content\n"
 }
 
+pub fn note_markdown_kind(kind: str, id: str, recorded: str, content: str, pinned: bool, explicit_pin: bool) -> str {
+  let pin = if explicit_pin { "pinned = $pinned\n" } else { "" }
+  "+++\nkind = \"$kind\"\nid = \"$id\"\nrecorded_at = $recorded\n${pin}+++\n$content\n"
+}
+
+fn is_bare_toml_key(key: str) -> bool {
+  if key.is_empty() { return false }
+  for i in 0..key.len() {
+    let b = key.byte(i)
+    let ok = std.text.is_ascii_lower(b) || std.text.is_ascii_upper(b) ||
+             std.text.is_ascii_digit(b) || b == 45 || b == 95
+    if !ok { return false }
+  }
+  true
+}
+
+fn hex_nibble(n: u8) -> str {
+  match n {
+    0 => "0", 1 => "1", 2 => "2", 3 => "3", 4 => "4", 5 => "5", 6 => "6", 7 => "7",
+    8 => "8", 9 => "9", 10 => "a", 11 => "b", 12 => "c", 13 => "d", 14 => "e", _ => "f",
+  }
+}
+
+fn toml_quote(text: str) -> str {
+  let out = "\""
+  for ch in text.chars() {
+    match ch {
+      34 => out.push("\\\""),
+      92 => out.push("\\\\"),
+      8 => out.push("\\b"),
+      9 => out.push("\\t"),
+      10 => out.push("\\n"),
+      12 => out.push("\\f"),
+      13 => out.push("\\r"),
+      _ if ch < 32 || ch == 127 => {
+        let b = ch.to_u8()
+        out.push("\\u00")
+        out.push(hex_nibble(b / 16))
+        out.push(hex_nibble(b % 16))
+      },
+      _ => std.text.push_char(mut out, ch),
+    }
+  }
+  out.push("\"")
+  out
+}
+
+fn toml_key(key: str) -> str {
+  if is_bare_toml_key(key) { key.clone() } else { toml_quote(key) }
+}
+
+fn is_int_text(text: str) -> bool {
+  !text.is_empty() && !text.contains(".") && !text.contains("e") && !text.contains("E")
+}
+
+fn is_valid_json_number_syntax(text: str) -> bool {
+  if text.is_empty() { return false }
+  let i: u64 = 0
+  let n = text.len()
+  if text.byte(i) == 45 {
+    i = i + 1
+    if i >= n { return false }
+  }
+  let first = text.byte(i)
+  if first == 48 {
+    i = i + 1
+    if i < n && std.text.is_ascii_digit(text.byte(i)) { return false }
+  } else if first >= 49 && first <= 57 {
+    i = i + 1
+    while i < n && std.text.is_ascii_digit(text.byte(i)) { i = i + 1 }
+  } else {
+    return false
+  }
+  if i < n && text.byte(i) == 46 {
+    i = i + 1
+    if i >= n || !std.text.is_ascii_digit(text.byte(i)) { return false }
+    while i < n && std.text.is_ascii_digit(text.byte(i)) { i = i + 1 }
+  }
+  if i < n && (text.byte(i) == 101 || text.byte(i) == 69) {
+    i = i + 1
+    if i < n && (text.byte(i) == 43 || text.byte(i) == 45) { i = i + 1 }
+    if i >= n || !std.text.is_ascii_digit(text.byte(i)) { return false }
+    while i < n && std.text.is_ascii_digit(text.byte(i)) { i = i + 1 }
+  }
+  i == n
+}
+
+fn valid_payload_value_at(value: std.json.Value, depth: u64) -> bool {
+  if depth > MAX_PAYLOAD_DEPTH { return false }
+  match value {
+    .Null => false,
+    .Bool { .. } | .Str { .. } => true,
+    .Number { value: n } => {
+      if !is_valid_json_number_syntax(n.text) { return false }
+      if is_int_text(n.text) {
+        let p: Option<i64> = try std.num.parse_i64(n.text)
+        p.is_some()
+      } else {
+        let p: Option<f64> = try std.num.parse_f64(n.text)
+        p is .Some(f) && std.f64.is_finite(f)
+      }
+    },
+    .List { items } => {
+      if depth + 1 > MAX_PAYLOAD_DEPTH { return false }
+      for i in 0..items.len() {
+        if !valid_payload_value_at(items[i], depth + 1) { return false }
+      }
+      true
+    },
+    .Object { keys, values } => {
+      if depth + 1 > MAX_PAYLOAD_DEPTH { return false }
+      if keys.len() != values.len() { return false }
+      let seen = Set.new<str>()
+      for i in 0..keys.len() {
+        if !seen.insert(keys[i].clone()) { return false }
+        if !valid_payload_value_at(values[i], depth + 1) { return false }
+      }
+      true
+    },
+  }
+}
+
+pub fn valid_payload_value(value: std.json.Value) -> bool {
+  valid_payload_value_at(value, 0)
+}
+
+pub fn valid_payload_map(payload: Map<str, std.json.Value>) -> bool {
+  for key in payload.keys_view() {
+    let .Some(v) = payload.lookup(key) else { return false }
+    if !valid_payload_value_at(v, 0) { return false }
+  }
+  true
+}
+
+fn encode_toml_value_at(value: std.json.Value, depth: u64) -> str fails { Invalid } {
+  if depth > MAX_PAYLOAD_DEPTH { fail Invalid {} }
+  match value {
+    .Null => fail Invalid {},
+    .Bool { value: b } => if b { "true" } else { "false" },
+    .Str { value: s } => toml_quote(s),
+    .Number { value: n } => {
+      if !is_valid_json_number_syntax(n.text) { fail Invalid {} }
+      if is_int_text(n.text) {
+        let parsed: Option<i64> = try std.num.parse_i64(n.text)
+        let .Some(_) = parsed else { fail Invalid {} }
+        n.text.clone()
+      } else {
+        let parsed: Option<f64> = try std.num.parse_f64(n.text)
+        let .Some(f) = parsed else { fail Invalid {} }
+        if !std.f64.is_finite(f) { fail Invalid {} }
+        n.text.clone()
+      }
+    },
+    .List { items } => {
+      if depth + 1 > MAX_PAYLOAD_DEPTH { fail Invalid {} }
+      let parts = Vec.new<str>()
+      for i in 0..items.len() {
+        parts.push(encode_toml_value_at(items[i], depth + 1)?)
+      }
+      "[${std.text.join(parts, ", ")}]"
+    },
+    .Object { keys, values } => {
+      if depth + 1 > MAX_PAYLOAD_DEPTH { fail Invalid {} }
+      if keys.len() != values.len() { fail Invalid {} }
+      let seen = Set.new<str>()
+      for i in 0..keys.len() {
+        if !seen.insert(keys[i].clone()) { fail Invalid {} }
+      }
+      let order = Vec.new<u64>()
+      for i in 0..keys.len() { order.push(i) }
+      order.sort_by(|a, b| std.text.cmp(keys[a], keys[b]))
+      let parts = Vec.new<str>()
+      for i in order {
+        let k = toml_key(keys[i])
+        let v = encode_toml_value_at(values[i], depth + 1)?
+        parts.push("$k = $v")
+      }
+      if parts.is_empty() { "{}" } else { "{ ${std.text.join(parts, ", ")} }" }
+    },
+  }
+}
+
+fn encode_toml_value(value: std.json.Value) -> str fails { Invalid } {
+  encode_toml_value_at(value, 0)?
+}
+
+pub fn render_fact_with_stamps(fact: Fact, stamp: str, valid_to_stamp: Option<str>, content: str, pinned: bool, explicit_pin: bool) -> str fails { Invalid } {
+  if !valid_kind(fact.kind) || !valid_source_type(fact.source_type) { fail Invalid {} }
+  let is_minimal_note = fact.written_by == "person" && fact.source_type == "user_stated" &&
+                        fact.channel_id.is_none() && fact.subject_ids.is_empty() &&
+                        fact.valid_to.is_none() && fact.payload.is_empty()
+  if is_minimal_note {
+    return note_markdown_kind(fact.kind, fact.id, stamp, content, pinned, explicit_pin || pinned)
+  }
+  if fact.written_by == "agent" && !fact.has_extra_metadata() && fact.source_type == "inferred" {
+    return markdown(fact.id, stamp, content, pinned)
+  }
+  let header = "+++\nid = ${toml_quote(fact.id)}\nkind = ${toml_quote(fact.kind)}\nrecorded_at = $stamp\n"
+  header.push("written_by = ${toml_quote(fact.written_by)}\nsource_type = ${toml_quote(fact.source_type)}\npinned = $pinned\n")
+  let subjects = Vec.new<str>()
+  for s in fact.subject_ids { subjects.push(toml_quote(s)) }
+  header.push("subject_ids = [${std.text.join(subjects, ", ")}]\n")
+  if fact.channel_id is .Some(ch) {
+    header.push("channel_id = ${toml_quote(ch)}\n")
+  }
+  if fact.valid_to is .Some(vt) {
+    let raw_vt = valid_to_stamp ?? vt
+    header.push("valid_to = $raw_vt\n")
+  }
+  if !fact.payload.is_empty() {
+    header.push("[payload]\n")
+    let keys = Vec.new<str>()
+    for k in fact.payload.keys_view() { keys.push(k.clone()) }
+    keys.sort_by(|a, b| std.text.cmp(a, b))
+    for k in keys {
+      let .Some(v) = fact.payload.lookup(k) else { fail Invalid {} }
+      let tk = toml_key(k)
+      let tv = encode_toml_value(v)?
+      header.push("$tk = $tv\n")
+    }
+  }
+  header.push("+++\n")
+  "$header$content\n"
+}
+
+pub fn render_fact(fact: Fact, stamp: str, content: str, pinned: bool, explicit_pin: bool) -> str fails { Invalid } {
+  render_fact_with_stamps(fact, stamp, fact.valid_to.clone(), content, pinned, explicit_pin)?
+}
+
 /// Render the supported header form with replacement content and pin.
 pub fn StoredFact.render(row: StoredFact, content: str, pinned: bool) -> str {
-  if row.fact.written_by == "person" {
-    return note_markdown(row.fact.id, row.stamp, content, pinned, row.explicit_pin || pinned)
+  let rendered: Option<str> = try render_fact_with_stamps(row.fact, row.stamp, row.valid_to_stamp.clone(), content, pinned, row.explicit_pin)
+  rendered ?? markdown(row.fact.id, row.stamp, content, pinned)
+}
+
+// --- Minimal strict TOML value parser for canonical frontmatter ---
+
+struct TomlCursor { text: str, pos: u64 }
+
+fn TomlCursor.skip_ws(mut c: TomlCursor) {
+  while c.pos < c.text.len() {
+    let b = c.text.byte(c.pos)
+    if b == 32 || b == 9 { c.pos = c.pos + 1 } else { break }
   }
-  markdown(row.fact.id, row.stamp, content, pinned)
+}
+
+fn hex_val(b: u8) -> u64 fails { Invalid } {
+  if b >= 48 && b <= 57 { return (b - 48).to_u64() }
+  if b >= 65 && b <= 70 { return (b - 55).to_u64() }
+  if b >= 97 && b <= 102 { return (b - 87).to_u64() }
+  fail Invalid {}
+}
+
+fn push_utf8_scalar(mut out: str, cp: u64) fails { Invalid } {
+  if cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) { fail Invalid {} }
+  let buf = std.bytes.Bytes.new()
+  if cp < 0x80 {
+    buf.push_byte(cp.to_u8())
+  } else if cp < 0x800 {
+    buf.push_byte((0xC0 | (cp >> 6)).to_u8())
+    buf.push_byte((0x80 | (cp & 0x3F)).to_u8())
+  } else if cp < 0x10000 {
+    buf.push_byte((0xE0 | (cp >> 12)).to_u8())
+    buf.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+    buf.push_byte((0x80 | (cp & 0x3F)).to_u8())
+  } else {
+    buf.push_byte((0xF0 | (cp >> 18)).to_u8())
+    buf.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+    buf.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+    buf.push_byte((0x80 | (cp & 0x3F)).to_u8())
+  }
+  let s: Option<str> = try buf.to_str()
+  let .Some(ch) = s else { fail Invalid {} }
+  out.push(ch)
+}
+
+fn TomlCursor.read_string(mut c: TomlCursor) -> str fails { Invalid } {
+  if c.pos >= c.text.len() || c.text.byte(c.pos) != 34 { fail Invalid {} }
+  c.pos = c.pos + 1
+  let out = ""
+  while c.pos < c.text.len() {
+    let b = c.text.byte(c.pos)
+    if b == 34 {
+      c.pos = c.pos + 1
+      return out
+    }
+    if b == 92 {
+      c.pos = c.pos + 1
+      if c.pos >= c.text.len() { fail Invalid {} }
+      let esc = c.text.byte(c.pos)
+      c.pos = c.pos + 1
+      match esc {
+        34 => out.push("\""),
+        92 => out.push("\\"),
+        98 => out.push("\u{0008}"),
+        116 => out.push("\t"),
+        110 => out.push("\n"),
+        102 => out.push("\u{000C}"),
+        114 => out.push("\r"),
+        117 => {
+          if c.pos + 4 > c.text.len() { fail Invalid {} }
+          let cp: u64 = 0
+          for i in 0..4 { cp = cp * 16 + hex_val(c.text.byte(c.pos + i))? }
+          c.pos = c.pos + 4
+          push_utf8_scalar(mut out, cp)?
+        },
+        85 => {
+          if c.pos + 8 > c.text.len() { fail Invalid {} }
+          let cp: u64 = 0
+          for i in 0..8 { cp = cp * 16 + hex_val(c.text.byte(c.pos + i))? }
+          c.pos = c.pos + 8
+          push_utf8_scalar(mut out, cp)?
+        },
+        _ => fail Invalid {},
+      }
+    } else if b < 32 && b != 9 {
+      fail Invalid {}
+    } else {
+      let start = c.pos
+      c.pos = c.pos + 1
+      while c.pos < c.text.len() && c.text.byte(c.pos) >= 128 && c.text.byte(c.pos) < 192 {
+        c.pos = c.pos + 1
+      }
+      out.push(c.text[start..c.pos])
+    }
+  }
+  fail Invalid {}
+}
+
+fn TomlCursor.read_key(mut c: TomlCursor) -> str fails { Invalid } {
+  c.skip_ws()
+  if c.pos >= c.text.len() { fail Invalid {} }
+  if c.text.byte(c.pos) == 34 {
+    return c.read_string()?
+  }
+  let start = c.pos
+  while c.pos < c.text.len() {
+    let b = c.text.byte(c.pos)
+    let ok = std.text.is_ascii_lower(b) || std.text.is_ascii_upper(b) ||
+             std.text.is_ascii_digit(b) || b == 45 || b == 95
+    if ok { c.pos = c.pos + 1 } else { break }
+  }
+  if c.pos == start { fail Invalid {} }
+  c.text[start..c.pos].clone()
+}
+
+fn TomlCursor.read_value(mut c: TomlCursor, depth: u64) -> std.json.Value fails { Invalid } {
+  if depth > MAX_PAYLOAD_DEPTH { fail Invalid {} }
+  c.skip_ws()
+  if c.pos >= c.text.len() { fail Invalid {} }
+  let b = c.text.byte(c.pos)
+  if b == 34 {
+    return .Str { value: c.read_string()? }
+  }
+  if b == 91 {
+    // Array
+    if depth + 1 > MAX_PAYLOAD_DEPTH { fail Invalid {} }
+    c.pos = c.pos + 1
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    c.skip_ws()
+    if c.pos < c.text.len() && c.text.byte(c.pos) == 93 {
+      c.pos = c.pos + 1
+      return .List { items: move items }
+    }
+    loop {
+      std.buf.push(mut items, move c.read_value(depth + 1)?)
+      c.skip_ws()
+      if c.pos >= c.text.len() { fail Invalid {} }
+      let sep = c.text.byte(c.pos)
+      if sep == 44 {
+        c.pos = c.pos + 1
+        c.skip_ws()
+        if c.pos < c.text.len() && c.text.byte(c.pos) == 93 {
+          c.pos = c.pos + 1
+          break
+        }
+      } else if sep == 93 {
+        c.pos = c.pos + 1
+        break
+      } else {
+        fail Invalid {}
+      }
+    }
+    return .List { items: move items }
+  }
+  if b == 123 {
+    // Inline table
+    if depth + 1 > MAX_PAYLOAD_DEPTH { fail Invalid {} }
+    c.pos = c.pos + 1
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let seen = Set.new<str>()
+    c.skip_ws()
+    if c.pos < c.text.len() && c.text.byte(c.pos) == 125 {
+      c.pos = c.pos + 1
+      return .Object { keys: move keys, values: move values }
+    }
+    loop {
+      let k = c.read_key()?
+      if seen.contains(k) { fail Invalid {} }
+      let _ = seen.insert(k.clone())
+      c.skip_ws()
+      if c.pos >= c.text.len() || c.text.byte(c.pos) != 61 { fail Invalid {} }
+      c.pos = c.pos + 1
+      let v = c.read_value(depth + 1)?
+      std.buf.push(mut keys, move k)
+      std.buf.push(mut values, move v)
+      c.skip_ws()
+      if c.pos >= c.text.len() { fail Invalid {} }
+      let sep = c.text.byte(c.pos)
+      if sep == 44 {
+        c.pos = c.pos + 1
+      } else if sep == 125 {
+        c.pos = c.pos + 1
+        break
+      } else {
+        fail Invalid {}
+      }
+    }
+    return .Object { keys: move keys, values: move values }
+  }
+  // Bool or number token
+  let start = c.pos
+  while c.pos < c.text.len() {
+    let ch = c.text.byte(c.pos)
+    if ch == 32 || ch == 9 || ch == 44 || ch == 93 || ch == 125 { break }
+    c.pos = c.pos + 1
+  }
+  let tok = c.text[start..c.pos].clone()
+  if tok == "true" { return .Bool { value: true } }
+  if tok == "false" { return .Bool { value: false } }
+  if tok.is_empty() || tok == "null" { fail Invalid {} }
+  if tok.len() > 1 && tok.byte(0) == 43 && tok.byte(1) != 45 {
+    tok = tok[1..tok.len()].clone()
+  }
+  if !is_valid_json_number_syntax(tok) { fail Invalid {} }
+  if is_int_text(tok) {
+    let parsed: Option<i64> = try std.num.parse_i64(tok)
+    let .Some(_) = parsed else { fail Invalid {} }
+    return .Number { value: std.json.Number { text: tok } }
+  }
+  let parsed: Option<f64> = try std.num.parse_f64(tok)
+  let .Some(f) = parsed else { fail Invalid {} }
+  if !std.f64.is_finite(f) { fail Invalid {} }
+  .Number { value: std.json.Number { text: tok } }
+}
+
+fn parse_toml_kv(line: str) -> (str, str) fails { Invalid } {
+  let c = TomlCursor { text: line.clone(), pos: 0 }
+  let key = c.read_key()?
+  c.skip_ws()
+  if c.pos >= line.len() || line.byte(c.pos) != 61 { fail Invalid {} }
+  c.pos = c.pos + 1
+  c.skip_ws()
+  (key, line[c.pos..line.len()].clone())
+}
+
+fn parse_canonical_uuid(text: str) -> str fails { Invalid, std.Malformed } {
+  if std.Uuid.parse(text)?.text() != text { fail Invalid {} }
+  text.clone()
 }
 
 /// Decode a supported file against its expected UUID and supplied mind and modification time.
 pub fn parse_fact(file: str, id: str, agent: str, updated: str) -> StoredFact fails { Invalid, std.Malformed } {
   if std.Uuid.parse(id)?.text() != id { fail Invalid {} }
-  let lines = file.lines()
-  let note = file.starts_with("+++\nkind = \"fact\"\n")
-  if lines.len() < 5 || !lines[3].starts_with("recorded_at = ") { fail Invalid {} }
-  let stamp = lines[3][14..lines[3].len()].clone()
-  let recorded = std.time.parse_rfc3339(stamp)?
-  if !note && lines.len() < 9 { fail Invalid {} }
-  let pin = if note { lines[4].clone() } else { lines[6].clone() }
-  let pinned = pin == "pinned = true"
-  let explicit_pin = pin != "+++"
-  let prefix = if note { note_markdown(id, stamp, "", pinned, explicit_pin) }
-    else { markdown(id, stamp, "", pinned) }
-  let start = prefix.len() - 1
-  if !file.starts_with(prefix[0..start]) || !file.ends_with("\n") || file.len() <= start { fail Invalid {} }
-  let fact = Fact { pinned, id: id.clone(), mind: agent.clone(), recorded_at: timestamp(recorded.ns), updated_at: updated.clone(),
-                    content: file[start..file.len()-1].clone() }
-  if note {
-    fact.written_by = "person"
-    fact.source_type = "user_stated"
+  if !file.starts_with("+++\n") || !file.ends_with("\n") { fail Invalid {} }
+  let close = file.find("\n+++\n") ?? 0
+  if close < 4 { fail Invalid {} }
+  let header = file[4..close].clone()
+  let start = close + 5
+  if file.len() <= start { fail Invalid {} }
+  let content = file[start..file.len() - 1].clone()
+
+  let lines = header.split("\n")
+  // Fast path for legacy plain agent fact and person note headers
+  if file.starts_with("+++\nkind = \"fact\"\n") && lines.len() >= 3 && lines.len() <= 4 {
+    if !lines[1].starts_with("id = \"") || !lines[2].starts_with("recorded_at = ") { fail Invalid {} }
+    let stamp = lines[2][14..lines[2].len()].clone()
+    let recorded = std.time.parse_rfc3339(stamp)?
+    let explicit_pin = lines.len() == 4
+    let pinned = false
+    if explicit_pin {
+      if lines[3] == "pinned = true" { pinned = true }
+      else if lines[3] != "pinned = false" { fail Invalid {} }
+    }
+    let expected = note_markdown(id, stamp, "", pinned, explicit_pin)
+    if file.starts_with(expected[0..expected.len() - 1]) {
+      let fact = Fact {
+        pinned, id: id.clone(), mind: agent.clone(),
+        recorded_at: timestamp(recorded.ns), updated_at: updated.clone(),
+        content, written_by: "person", source_type: "user_stated",
+      }
+      return StoredFact { fact, recorded, stamp, explicit_pin }
+    }
   }
-  StoredFact { fact, recorded, stamp, explicit_pin }
+
+  let got_id: Option<str> = .None
+  let got_kind: Option<str> = .None
+  let got_stamp: Option<str> = .None
+  let got_written_by: Option<str> = .None
+  let got_source_type: Option<str> = .None
+  let got_pinned: Option<bool> = .None
+  let got_subjects: Option<Vec<str>> = .None
+  let got_channel: Option<str> = .None
+  let got_valid_to: Option<str> = .None
+  let got_valid_to_stamp: Option<str> = .None
+  let payload = Map.new<str, std.json.Value>()
+  let in_payload = false
+  let seen_top = Set.new<str>()
+
+  for line in lines {
+    if line.is_empty() { fail Invalid {} }
+    if line == "[payload]" {
+      if in_payload { fail Invalid {} }
+      in_payload = true
+      continue
+    }
+    if line.starts_with("[") || line.starts_with("#") { fail Invalid {} }
+    let (key, raw_val) = parse_toml_kv(line)?
+    if in_payload {
+      if payload.contains(key) { fail Invalid {} }
+      let vc = TomlCursor { text: raw_val, pos: 0 }
+      let val = vc.read_value(0)?
+      vc.skip_ws()
+      if vc.pos != vc.text.len() { fail Invalid {} }
+      if !valid_payload_value(val) { fail Invalid {} }
+      payload.insert(move key, move val)
+      continue
+    }
+    if seen_top.contains(key) { fail Invalid {} }
+    let _ = seen_top.insert(key.clone())
+    match key {
+      "id" => {
+        let vc = TomlCursor { text: raw_val, pos: 0 }
+        let s = vc.read_string()?
+        vc.skip_ws()
+        if vc.pos != vc.text.len() { fail Invalid {} }
+        if parse_canonical_uuid(s)? != id { fail Invalid {} }
+        got_id = .Some(s)
+      },
+      "kind" => {
+        let vc = TomlCursor { text: raw_val, pos: 0 }
+        let s = vc.read_string()?
+        vc.skip_ws()
+        if vc.pos != vc.text.len() || !valid_kind(s) { fail Invalid {} }
+        got_kind = .Some(s)
+      },
+      "recorded_at" => {
+        let _ = std.time.parse_rfc3339(raw_val)?
+        got_stamp = .Some(raw_val)
+      },
+      "written_by" => {
+        let vc = TomlCursor { text: raw_val, pos: 0 }
+        let s = vc.read_string()?
+        vc.skip_ws()
+        if vc.pos != vc.text.len() || (s != "agent" && s != "person") { fail Invalid {} }
+        got_written_by = .Some(s)
+      },
+      "source_type" => {
+        let vc = TomlCursor { text: raw_val, pos: 0 }
+        let s = vc.read_string()?
+        vc.skip_ws()
+        if vc.pos != vc.text.len() || !valid_source_type(s) { fail Invalid {} }
+        got_source_type = .Some(s)
+      },
+      "pinned" => {
+        if raw_val == "true" { got_pinned = .Some(true) }
+        else if raw_val == "false" { got_pinned = .Some(false) }
+        else { fail Invalid {} }
+      },
+      "subject_ids" => {
+        let vc = TomlCursor { text: raw_val, pos: 0 }
+        let v = vc.read_value(0)?
+        vc.skip_ws()
+        if vc.pos != vc.text.len() { fail Invalid {} }
+        let .List { items } = v else { fail Invalid {} }
+        if items.len() > 50 { fail Invalid {} }
+        let subs = Vec.new<str>()
+        for i in 0..items.len() {
+          let .Str { value: su } = items[i] else { fail Invalid {} }
+          subs.push(parse_canonical_uuid(su)?)
+        }
+        got_subjects = .Some(subs)
+      },
+      "channel_id" => {
+        let vc = TomlCursor { text: raw_val, pos: 0 }
+        let s = vc.read_string()?
+        vc.skip_ws()
+        if vc.pos != vc.text.len() { fail Invalid {} }
+        got_channel = .Some(parse_canonical_uuid(s)?)
+      },
+      "valid_to" => {
+        let parsed = std.time.parse_rfc3339(raw_val)?
+        got_valid_to = .Some(timestamp(parsed.ns))
+        got_valid_to_stamp = .Some(raw_val)
+      },
+      _ => fail Invalid {},
+    }
+  }
+
+  let .Some(_) = got_id else { fail Invalid {} }
+  let .Some(kind) = got_kind else { fail Invalid {} }
+  let .Some(stamp) = got_stamp else { fail Invalid {} }
+  let recorded = std.time.parse_rfc3339(stamp)?
+
+  // Determine whether this is a minimal person note (no written_by / source_type / subject_ids)
+  let is_minimal_note = got_written_by.is_none() && got_source_type.is_none() &&
+                        got_subjects.is_none() && got_channel.is_none() &&
+                        got_valid_to.is_none() && payload.is_empty()
+  if is_minimal_note {
+    let explicit_pin = got_pinned.is_some()
+    let pinned = got_pinned ?? false
+    let expected = note_markdown_kind(kind, id, stamp, "", pinned, explicit_pin)
+    if !file.starts_with(expected[0..expected.len() - 1]) { fail Invalid {} }
+    let fact = Fact {
+      pinned, id: id.clone(), mind: agent.clone(), kind,
+      recorded_at: timestamp(recorded.ns), updated_at: updated.clone(),
+      content, written_by: "person", source_type: "user_stated",
+    }
+    return StoredFact { fact, recorded, stamp, explicit_pin }
+  }
+
+  let .Some(written_by) = got_written_by else { fail Invalid {} }
+  let .Some(source_type) = got_source_type else { fail Invalid {} }
+  let .Some(pinned) = got_pinned else { fail Invalid {} }
+  let .Some(subject_ids) = got_subjects else { fail Invalid {} }
+
+  let fact = Fact {
+    id: id.clone(), mind: agent.clone(), content,
+    recorded_at: timestamp(recorded.ns), updated_at: updated.clone(),
+    kind, pinned, channel_id: got_channel, subject_ids, valid_to: got_valid_to,
+    source_type, written_by, payload,
+  }
+  StoredFact { fact, recorded, stamp, explicit_pin: true, valid_to_stamp: got_valid_to_stamp }
 }
 
 pub fn timestamp(ns: i64) -> str {
@@ -73,10 +695,17 @@ pub fn note_time(stamp: str) -> str {
 }
 
 pub fn declared_fact(file: str, agent: str) -> StoredFact fails { Invalid, std.Malformed } {
-  let lines = file.lines()
-  let pos: u64 = if file.starts_with("+++\nkind = \"fact\"\n") { 2 } else { 1 }
-  if lines.len() <= pos { fail Invalid {} }
-  let fields = lines[pos].split("\"")
-  if fields.len() != 3 { fail Invalid {} }
-  parse_fact(file, fields[1], agent, "")?
+  if !file.starts_with("+++\n") { fail Invalid {} }
+  let close = file.find("\n+++\n") ?? 0
+  if close < 4 { fail Invalid {} }
+  let header = file[4..close].clone()
+  for line in header.split("\n") {
+    if line == "[payload]" { break }
+    if line.starts_with("id = ") {
+      let vc = TomlCursor { text: line[5..line.len()].clone(), pos: 0 }
+      let id = vc.read_string()?
+      return parse_fact(file, id, agent, "")?
+    }
+  }
+  fail Invalid {}
 }

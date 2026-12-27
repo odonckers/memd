@@ -46,7 +46,9 @@ for script in \
   damage_test.py \
   recovery.py \
   mcp_test.py \
-  backup_test.py
+  backup_test.py \
+  kinds_test.py \
+  index_cache_test.py
 do
   echo "==> tests/$script"
   python3 -B "tests/$script" "$work/memd"

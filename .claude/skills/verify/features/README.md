@@ -45,3 +45,4 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 - [Search and priming](./search-and-priming.md) covers BM25 search, chronological pagination, standing and cued priming layers, `standing_hash` caching, and `primings.jsonl` logging.
 - [Transfer, damage, and recovery](./transfer-damage-and-recovery.md) covers `/v1/export`, `/v1/import`, duplicate conflict refusal, damaged Markdown refusal, and offline `memd backup` and `memd restore`.
 - [Open MCP](./open-mcp.md) covers `memd mcp` JSON-RPC handshake, tool and resource discovery, full CRUD and priming execution, credentials file enforcement, and live revocation.
+- [Kinds and index cache](./kinds-and-index-cache.md) covers all 7 typed memory kinds, full v1 metadata CRUD, priming XML `kind`/`valid_to`/`overdue`, and the rebuildable `0600` index cache plus `memd reindex`.

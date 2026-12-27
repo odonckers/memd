@@ -212,6 +212,27 @@ with ExitStack() as stack:
             err = pmcp.raw_line(json.dumps({"jsonrpc": "2.0", "id": 9, "method": "ping", "params": bad_params}))
             assert err["error"]["code"] == -32602 and err["id"] == 9, (bad_params, err)
 
+        # Tool argument schema enforcement (additionalProperties: false, non-null payload, field types) -> -32602
+        mid2_before = (mind / f"{mid2}.md").read_bytes()
+        files_before = set(mind.glob("*.md"))
+        bad_tool_calls = [
+            ("memory_edit", {"id": mid2, "content": 42}),
+            ("memory_edit", {"id": mid2, "kind": "belief", "valid_too": "2028-01-01T00:00:00Z"}),
+            ("memory_edit", {"id": mid2, "payload": None}),
+            ("memory_remember", {"content": "peach", "payload": None}),
+            ("memory_remember", {"content": "peach", "payload": []}),
+            ("memory_remember", {"content": "peach", "subject_ids": [123]}),
+            ("memory_remember", {"content": "peach", "extra_key": True}),
+            ("memory_recall", {"kind": ""}),
+            ("memory_recall", {"kind": None}),
+            ("memory_capabilities", {"unexpected": 1}),
+        ]
+        for name, bad_args in bad_tool_calls:
+            reply = pmcp.request("tools/call", {"name": name, "arguments": bad_args})
+            assert "error" in reply and reply["error"]["code"] == -32602, (name, bad_args, reply)
+        assert (mind / f"{mid2}.md").read_bytes() == mid2_before
+        assert set(mind.glob("*.md")) == files_before
+
         # Batch requests, empty batch, and all-notification batch.
         batch_reply = pmcp.raw_line(json.dumps([
             {"jsonrpc": "2.0", "id": 1, "method": "ping"},

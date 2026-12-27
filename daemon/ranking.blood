@@ -27,22 +27,7 @@ fn common(term: str) -> bool {
 
 // Document length includes every token, even terms excluded from queries.
 fn lexemes(text: str, limit: u64) -> Vec<str> {
-  let result = Vec.new<str>()
-  let start: u64 = 0
-  let pos: u64 = 0
-  let count: u64 = 0
-  for ch in text.chars() {
-    if count == limit { break }
-    let next = pos + std.text.decode_char(text, pos).len
-    if !std.text.is_alphanumeric(ch) {
-      if pos > start { result.push(std.text.lower(text[start..pos])) }
-      start = next
-    }
-    pos = next
-    count = count + 1
-  }
-  if pos > start { result.push(std.text.lower(text[start..pos])) }
-  result
+  store.lexemes(text, limit)
 }
 
 @derive(Copy)
@@ -54,25 +39,20 @@ struct Index {
   total: u64,
 }
 
-fn build_index(move records: Vec<store.Fact>) -> Index {
+fn index_from_cached(move cached: store.CachedIndex) -> Index {
   let postings = Map.new<str, Vec<Posting>>()
-  let lengths = Vec.new<u64>()
-  let total: u64 = 0
-  for i in 0..records.len() {
-    let text = records[i].content
-    let tokens = lexemes(text, text.len())
-    lengths.push(tokens.len())
-    total = total + tokens.len()
-    let counts = Map.new<str, u64>()
-    for term in tokens {
-      let n = counts.lookup(term) ?? 0
-      counts.insert(term.clone(), n + 1)
-    }
-    for term in counts.keys_view() {
-      postings.push_entry(term.clone(), Posting { row: i, frequency: counts.lookup(term) ?? 0 })
-    }
+  for term in cached.postings.keys_view() {
+    let .Some(list) = cached.postings.lookup(term) else { continue }
+    let converted = Vec.new<Posting>()
+    for p in list { converted.push(Posting { row: p.row, frequency: p.frequency }) }
+    postings.insert(term.clone(), move converted)
   }
-  Index { records: move records, postings, lengths, total }
+  Index { records: cached.records, postings, lengths: cached.lengths, total: cached.total }
+}
+
+fn build_index(move records: Vec<store.Fact>) -> Index {
+  let cached = store.build_cached_index("", [], move records)
+  index_from_cached(cached)
 }
 
 fn inverse_frequency(rows: u64, hits: u64) -> f64 {

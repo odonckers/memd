@@ -3,7 +3,7 @@ namespace memd
 @derive(std.Json)
 struct Page { memories: Vec<store.Fact>, next: Option<str> }
 
-fn list_facts(db: store.Store, r: Request) -> Reply needs { std.os.Libc, std.sys.Fs }
+fn list_facts(db: store.Store, r: Request, cache_dir: str) -> Reply needs { std.os.Libc, std.sys.Fs }
     fails { std.os.Errno, store.Invalid, std.sys.IoError, std.Malformed } {
   let query: Option<str> = .None
   let limit: u64 = 50
@@ -14,7 +14,7 @@ fn list_facts(db: store.Store, r: Request) -> Reply needs { std.os.Libc, std.sys
     let value = param.value.clone()
     match param.key {
       "kind" => {
-        if !valid_kind(value) { return bad("`kind` must be episode, fact, intent or trait.") }
+        if !valid_kind(value) { return bad("`kind` must be fact, episode, intent, skill, trait, narrative or belief.") }
         let _ = kinds.insert(move value)
       },
       "pinned" => {
@@ -34,12 +34,17 @@ fn list_facts(db: store.Store, r: Request) -> Reply needs { std.os.Libc, std.sys
     std.Malformed { .. } | std.Overflow { .. } => return bad("`cursor` is not one this server gave."),
   }
   let matches = Vec.new<store.Fact>()
-  if kinds.is_empty() || kinds.contains("fact") {
-    let index = build_index(db.list(r.agent)?)
-    match query {
-      .None => { matches = index.records },
-      .Some(text) => { if !text.is_empty() { matches = index.search(text, text.len()) } },
+  let index = index_from_cached(db.load_index(r.agent, cache_dir)?)
+  match query {
+    .None => { matches = index.records },
+    .Some(text) => { if !text.is_empty() { matches = index.search(text, text.len()) } },
+  }
+  if !kinds.is_empty() {
+    let selected = Vec.new<store.Fact>()
+    for fact in move matches {
+      if kinds.contains(fact.kind) { selected.push(move fact) }
     }
+    matches = move selected
   }
   if pinned {
     let selected = Vec.new<store.Fact>()

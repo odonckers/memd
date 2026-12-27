@@ -1,0 +1,444 @@
+namespace store
+
+pub const CACHE_MAGIC: str = "MEMDIDX1"
+pub const CACHE_VERSION: u64 = 2
+const MAX_CACHE_BYTES: u64 = 67108864
+
+/// Document tokenization shared by the index cache and BM25 ranker.
+/// Document length includes every token, even terms excluded from queries.
+pub fn lexemes(text: str, limit: u64) -> Vec<str> {
+  let result = Vec.new<str>()
+  let start: u64 = 0
+  let pos: u64 = 0
+  let count: u64 = 0
+  for ch in text.chars() {
+    if count == limit { break }
+    let next = pos + std.text.decode_char(text, pos).len
+    if !std.text.is_alphanumeric(ch) {
+      if pos > start { result.push(std.text.lower(text[start..pos])) }
+      start = next
+    }
+    pos = next
+    count = count + 1
+  }
+  if pos > start { result.push(std.text.lower(text[start..pos])) }
+  result
+}
+
+@derive(Eq, std.Json)
+pub struct FileStamp {
+  name: str,
+  mtime_sec: i64,
+  mtime_nsec: i64,
+  ctime_sec: i64 = 0,
+  ctime_nsec: i64 = 0,
+  size: i64,
+  ino: u64,
+}
+
+@derive(Copy, std.Json)
+pub struct Posting { row: u64, frequency: u64 }
+
+@derive(std.Json)
+pub struct CachedIndex {
+  magic: str,
+  version: u64,
+  agent: str,
+  digest: str = "",
+  fingerprint: Vec<FileStamp>,
+  records: Vec<Fact>,
+  lengths: Vec<u64>,
+  total: u64,
+  postings: Map<str, Vec<Posting>>,
+}
+
+pub fn fingerprint_matches(a: Vec<FileStamp>, b: Vec<FileStamp>) -> bool {
+  if a.len() != b.len() { return false }
+  for i in 0..a.len() {
+    if a[i].name != b[i].name ||
+        a[i].mtime_sec != b[i].mtime_sec ||
+        a[i].mtime_nsec != b[i].mtime_nsec ||
+        a[i].ctime_sec != b[i].ctime_sec ||
+        a[i].ctime_nsec != b[i].ctime_nsec ||
+        a[i].size != b[i].size ||
+        a[i].ino != b[i].ino {
+      return false
+    }
+  }
+  true
+}
+
+fn push_framed_str(mut b: std.bytes.Bytes, s: str) {
+  b.push_u64_le(s.len())
+  b.push_str(s)
+}
+
+fn push_framed_opt_str(mut b: std.bytes.Bytes, opt: Option<str>) {
+  match opt {
+    .None => b.push_byte(0),
+    .Some(s) => {
+      b.push_byte(1)
+      push_framed_str(mut b, s)
+    },
+  }
+}
+
+fn push_canonical_value(mut b: std.bytes.Bytes, v: std.json.Value, depth: u64) -> bool {
+  if depth > MAX_PAYLOAD_DEPTH { return false }
+  match v {
+    .Null => false,
+    .Bool { value: x } => {
+      b.push_byte(1)
+      b.push_byte(if x { 1 } else { 0 })
+      true
+    },
+    .Number { value: n } => {
+      if !is_valid_json_number_syntax(n.text) { return false }
+      b.push_byte(2)
+      push_framed_str(mut b, n.text)
+      true
+    },
+    .Str { value: s } => {
+      b.push_byte(3)
+      push_framed_str(mut b, s)
+      true
+    },
+    .List { items } => {
+      if depth + 1 > MAX_PAYLOAD_DEPTH { return false }
+      b.push_byte(4)
+      b.push_u64_le(items.len())
+      for i in 0..items.len() {
+        if !push_canonical_value(mut b, items[i], depth + 1) { return false }
+      }
+      true
+    },
+    .Object { keys, values } => {
+      if depth + 1 > MAX_PAYLOAD_DEPTH || keys.len() != values.len() { return false }
+      let order = Vec.new<u64>()
+      for i in 0..keys.len() { order.push(i) }
+      order.sort_by(|x, y| std.text.cmp(keys[x], keys[y]))
+      for j in 1..order.len() {
+        if keys[order[j - 1]] == keys[order[j]] { return false }
+      }
+      b.push_byte(5)
+      b.push_u64_le(order.len())
+      for idx in order {
+        push_framed_str(mut b, keys[idx])
+        if !push_canonical_value(mut b, values[idx], depth + 1) { return false }
+      }
+      true
+    },
+  }
+}
+
+fn compute_cache_digest(cache: CachedIndex) -> Option<str> {
+  let b = std.bytes.Bytes.new()
+  push_framed_str(mut b, cache.magic)
+  b.push_u64_le(cache.version)
+  push_framed_str(mut b, cache.agent)
+  b.push_u64_le(cache.fingerprint.len())
+  for fs in cache.fingerprint {
+    push_framed_str(mut b, fs.name)
+    b.push_i64(fs.mtime_sec)
+    b.push_byte(0)
+    b.push_i64(fs.mtime_nsec)
+    b.push_byte(0)
+    b.push_i64(fs.ctime_sec)
+    b.push_byte(0)
+    b.push_i64(fs.ctime_nsec)
+    b.push_byte(0)
+    b.push_i64(fs.size)
+    b.push_byte(0)
+    b.push_u64_le(fs.ino)
+  }
+  b.push_u64_le(cache.records.len())
+  for r in cache.records {
+    push_framed_str(mut b, r.id)
+    push_framed_str(mut b, r.mind)
+    push_framed_str(mut b, r.content)
+    push_framed_str(mut b, r.recorded_at)
+    push_framed_str(mut b, r.updated_at)
+    push_framed_str(mut b, r.kind)
+    b.push_byte(if r.pinned { 1 } else { 0 })
+    push_framed_opt_str(mut b, r.channel_id)
+    b.push_u64_le(r.subject_ids.len())
+    for s in r.subject_ids { push_framed_str(mut b, s) }
+    push_framed_opt_str(mut b, r.valid_to)
+    push_framed_str(mut b, r.source_type)
+    push_framed_str(mut b, r.written_by)
+    let pkeys = Vec.new<str>()
+    for k in r.payload.keys_view() { pkeys.push(k.clone()) }
+    pkeys.sort_by(|x, y| std.text.cmp(x, y))
+    b.push_u64_le(pkeys.len())
+    for k in pkeys {
+      let .Some(v) = r.payload.lookup(k) else { return .None }
+      push_framed_str(mut b, k)
+      if !push_canonical_value(mut b, v, 0) { return .None }
+    }
+  }
+  b.push_u64_le(cache.lengths.len())
+  for l in cache.lengths { b.push_u64_le(l) }
+  b.push_u64_le(cache.total)
+  let terms = Vec.new<str>()
+  for t in cache.postings.keys_view() { terms.push(t.clone()) }
+  terms.sort_by(|x, y| std.text.cmp(x, y))
+  b.push_u64_le(terms.len())
+  for t in terms {
+    let .Some(hits) = cache.postings.lookup(t) else { return .None }
+    push_framed_str(mut b, t)
+    b.push_u64_le(hits.len())
+    for h in hits {
+      b.push_u64_le(h.row)
+      b.push_u64_le(h.frequency)
+    }
+  }
+  .Some(std.enc.hex_32(std.crypto.sha256(b.view_of())))
+}
+
+pub fn build_cached_index(agent: str, move fingerprint: Vec<FileStamp>, move records: Vec<Fact>) -> CachedIndex {
+  let postings = Map.new<str, Vec<Posting>>()
+  let lengths = Vec.new<u64>()
+  let total: u64 = 0
+  for i in 0..records.len() {
+    let text = records[i].content
+    let tokens = lexemes(text, text.len())
+    lengths.push(tokens.len())
+    total = total + tokens.len()
+    let counts = Map.new<str, u64>()
+    for term in tokens {
+      let n = counts.lookup(term) ?? 0
+      counts.insert(term.clone(), n + 1)
+    }
+    for term in counts.keys_view() {
+      postings.push_entry(term.clone(), Posting { row: i, frequency: counts.lookup(term) ?? 0 })
+    }
+  }
+  let built = CachedIndex {
+    magic: CACHE_MAGIC.clone(),
+    version: CACHE_VERSION,
+    agent: agent.clone(),
+    digest: "",
+    fingerprint,
+    records: move records,
+    lengths,
+    total,
+    postings,
+  }
+  built.digest = compute_cache_digest(built) ?? ""
+  built
+}
+
+pub fn encode_cache(cache: CachedIndex) -> str {
+  std.json.encode(cache)
+}
+
+pub fn decode_cache(raw: str, agent: str) -> Option<CachedIndex> {
+  let parsed: Option<CachedIndex> = try std.json.decode<CachedIndex>(raw)
+  let .Some(cache) = parsed else { return .None }
+  if cache.magic != CACHE_MAGIC || cache.version != CACHE_VERSION || cache.agent != agent {
+    return .None
+  }
+  if cache.digest.len() != 64 { return .None }
+  let .Some(expected) = compute_cache_digest(cache) else { return .None }
+  if !std.crypto.ct_eq(std.bytes.of_str(cache.digest), std.bytes.of_str(expected)) {
+    return .None
+  }
+  let n = cache.records.len()
+  if cache.lengths.len() != n { return .None }
+  let sum: u64 = 0
+  for l in cache.lengths {
+    if l > cache.total || sum > cache.total - l { return .None }
+    sum = sum + l
+  }
+  if sum != cache.total { return .None }
+  for term in cache.postings.keys_view() {
+    let .Some(hits) = cache.postings.lookup(term) else { return .None }
+    for hit in hits {
+      if hit.row >= n { return .None }
+    }
+  }
+  .Some(cache)
+}
+
+pub fn cache_path(cache_dir: str, agent: str) -> str {
+  "$cache_dir/index/$agent.idx"
+}
+
+fn check_private_cache_dir(path: str) needs { std.os.Libc } fails { Invalid, std.os.Errno } {
+  let st = std.os.lstat(path)?
+  let .Some(uid) = std.os.current_euid() else { fail Invalid {} }
+  if std.sys.stat_uid(st) != uid || std.sys.stat_mode(st) != 0o40700 { fail Invalid {} }
+}
+
+fn ensure_cache_ancestors(target: str) needs { std.os.Libc } fails { Invalid, std.os.Errno } {
+  preflight_parents(target)?
+  if !target.starts_with("/") || target == "/" || target.contains("\0") { fail Invalid {} }
+  let parts = target[1..target.len()].clone().split("/")
+  if parts.is_empty() { fail Invalid {} }
+  let cur = ""
+  for i in 0..parts.len() {
+    let part = parts[i].clone()
+    if part.is_empty() || part == "." || part == ".." { fail Invalid {} }
+    let prev = if cur.is_empty() { "/" } else { cur.clone() }
+    cur.push("/$part")
+    if !present(cur)? {
+      directory(cur)?
+      std.os.sync_dir(prev)?
+    } else {
+      let st = std.os.lstat(cur)?
+      if (std.sys.stat_mode(st) & 0o170000) != 0o040000 { fail Invalid {} }
+    }
+  }
+}
+
+pub fn prepare_cache_dirs(cache_dir: str) needs { std.os.Libc } fails { Invalid, std.os.Errno } {
+  ensure_cache_ancestors(cache_dir)?
+  check_path(cache_dir)?
+  check_private_cache_dir(cache_dir)?
+  let index_dir = "$cache_dir/index"
+  ensure_cache_ancestors(index_dir)?
+  check_path(index_dir)?
+  check_private_cache_dir(index_dir)?
+}
+
+pub fn fingerprint_mind(dir: str) -> Vec<FileStamp> needs { std.os.Libc } fails { Invalid, std.os.Errno } {
+  let listing = std.os.list_dir_lossless(dir)?
+  if !listing.invalid.is_empty() { fail Invalid {} }
+  let .Some(uid) = std.os.current_euid() else { fail Invalid {} }
+  let stamps = Vec.new<FileStamp>()
+  for entry in listing.entries {
+    if !entry.name.ends_with(".md") || entry.name.starts_with(".") { continue }
+    let st = std.os.lstat("$dir/${entry.name}")?
+    if std.sys.stat_uid(st) != uid || std.sys.stat_nlink(st) != 1 || std.sys.stat_mode(st) != 0o100600 {
+      fail Invalid {}
+    }
+    let mt = std.sys.stat_mtime(st)
+    let ct = std.sys.stat_ctime(st)
+    stamps.push(FileStamp {
+      name: entry.name.clone(),
+      mtime_sec: mt.sec,
+      mtime_nsec: mt.nsec,
+      ctime_sec: ct.sec,
+      ctime_nsec: ct.nsec,
+      size: std.sys.stat_size(st),
+      ino: std.sys.stat_ino(st),
+    })
+  }
+  stamps.sort_by(|a, b| std.text.cmp(a.name, b.name))
+  stamps
+}
+
+pub fn load_cache_safe(cache_dir: str, agent: str, expected_fp: Vec<FileStamp>) -> Option<CachedIndex>
+    needs { std.os.Libc } {
+  if cache_dir.is_empty() || !valid_agent(agent) { return .None }
+  try {
+    check_path(cache_dir)?
+    check_private_cache_dir(cache_dir)?
+    let index_dir = "$cache_dir/index"
+    check_private_cache_dir(index_dir)?
+    let path = cache_path(cache_dir, agent)
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let fd = std.os.open(path, flags, 0)?
+    defer std.os.close_quiet(move fd)
+    let stat = fd.fstat()?
+    let .Some(uid) = std.os.current_euid() else { return .None }
+    if std.sys.stat_uid(stat) != uid || std.sys.stat_nlink(stat) != 1 ||
+        std.sys.stat_mode(stat) != 0o100600 ||
+        std.sys.stat_size(stat) > MAX_CACHE_BYTES.to_i64() {
+      return .None
+    }
+    let bytes = std.bytes.Bytes.new()
+    let chunk = [0u8; 8192]
+    loop {
+      let n = fd.read(mut chunk)?
+      if n == 0 { break }
+      if bytes.len() + n > MAX_CACHE_BYTES { return .None }
+      bytes.push_bytes(chunk[0..n])
+    }
+    let text: Option<str> = try bytes.to_str()
+    let .Some(raw) = text else { return .None }
+    let .Some(cached) = decode_cache(raw, agent) else { return .None }
+    if !fingerprint_matches(cached.fingerprint, expected_fp) { return .None }
+    .Some(cached)
+  } catch {
+    _ => .None,
+  }
+}
+
+fn unlink_if_unsafe_mode(path: str) needs { std.os.Libc } {
+  let st_opt: Option<std.sys.CStat> = try std.os.lstat(path)
+  if st_opt is .Some(st) {
+    let .Some(uid) = std.os.current_euid() else { return }
+    if std.sys.stat_mode(st) != 0o100600 || std.sys.stat_uid(st) != uid || std.sys.stat_nlink(st) != 1 {
+      std.os.unlink_quiet(path)
+    }
+  }
+}
+
+pub fn save_cache_safe(cache_dir: str, agent: str, cache: CachedIndex) needs { std.os.Libc } {
+  if cache_dir.is_empty() || !valid_agent(agent) { return }
+  let _: Option<()> = try {
+    prepare_cache_dirs(cache_dir)?
+    let encoded = encode_cache(cache)
+    if encoded.len() > MAX_CACHE_BYTES { return }
+    let path = cache_path(cache_dir, agent)
+    unlink_if_unsafe_mode(path)
+    std.os.replace_file_bytes_with_mode(std.bytes.of_str(path), std.bytes.of_str(encoded), .Synced, 0o600)?
+  }
+}
+
+/// Load a mind's cached index if fresh and safe, otherwise rebuild from Markdown and persist best-effort.
+pub fn Store.load_index(db: Store, agent: str, cache_dir: str) -> CachedIndex
+    needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, Invalid, std.sys.IoError } {
+  let dir = db.mind(agent)?
+  let fp_opt: Option<Vec<FileStamp>> = try fingerprint_mind(dir)
+  if fp_opt is .Some(fp) && !cache_dir.is_empty() {
+    if load_cache_safe(cache_dir, agent, fp) is .Some(cached) {
+      return cached
+    }
+  }
+  let records = db.list(agent)?
+  let has_fp = fp_opt.is_some()
+  let fp = fp_opt ?? Vec.new<FileStamp>()
+  let built = build_cached_index(agent, fp, move records)
+  if !cache_dir.is_empty() && has_fp {
+    save_cache_safe(cache_dir, agent, built)
+  }
+  built
+}
+
+/// Rebuild and verify the index cache for one agent, returning the number of indexed records.
+pub fn Store.reindex(db: Store, agent: str, cache_dir: str) -> u64
+    needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, Invalid, std.sys.IoError } {
+  let dir = db.mind(agent)?
+  let fp = fingerprint_mind(dir)?
+  let records = db.list(agent)?
+  let count = records.len()
+  let built = build_cached_index(agent, fp, move records)
+  if built.digest.is_empty() { fail Invalid {} }
+  prepare_cache_dirs(cache_dir)?
+  let encoded = encode_cache(built)
+  if encoded.len() > MAX_CACHE_BYTES { fail Invalid {} }
+  let path = cache_path(cache_dir, agent)
+  unlink_if_unsafe_mode(path)
+  std.os.replace_file_bytes_with_mode(std.bytes.of_str(path), std.bytes.of_str(encoded), .Synced, 0o600)?
+  let verified = load_cache_safe(cache_dir, agent, fingerprint_mind(dir)?)
+  if verified.is_none() { fail Invalid {} }
+  count
+}
+
+/// List all valid agent mind directories under the store root, sorted by name.
+pub fn Store.list_agents(db: Store) -> Vec<str>
+    needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, Invalid, std.sys.IoError } {
+  db.verify_root()?
+  let agents = Vec.new<str>()
+  for entry in std.sys.Fs.list(db.root)? {
+    if !valid_agent(entry.name) { continue }
+    let st = std.os.lstat("${db.root}/${entry.name}")?
+    if (std.sys.stat_mode(st) & 0o170000) == 0o040000 {
+      agents.push(entry.name.clone())
+    }
+  }
+  agents.sort_by(|a, b| std.text.cmp(a, b))
+  agents
+}

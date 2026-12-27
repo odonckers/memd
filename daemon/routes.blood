@@ -94,32 +94,91 @@ fn valid_subjects(value: std.json.Cursor) -> bool fails { std.json.Bad } {
 }
 
 fn valid_kind(kind: str) -> bool {
-  kind == "fact" || kind == "episode" || kind == "intent" || kind == "trait"
+  store.valid_kind(kind)
 }
 
-fn valid_payload(value: std.json.Cursor) -> bool fails { std.json.Bad } {
-  if value.kind()? == .Null { return false }
-  if value.kind()? == .Number {
+fn valid_payload_at(value: std.json.Cursor, depth: u64) -> bool fails { std.json.Bad } {
+  if depth > store.MAX_PAYLOAD_DEPTH { return false }
+  let kind = value.kind()?
+  if kind == .Null { return false }
+  if kind == .Number {
     let raw = std.text.from_utf8_slice(value.raw()?) ?? ""
-    return raw.contains(".") || raw.contains("e") || raw.contains("E") || (try value.as_i64()).is_ok()
+    if raw.contains(".") || raw.contains("e") || raw.contains("E") {
+      let f_opt: Option<f64> = try value.as_f64()
+      return f_opt is .Some(f) && std.f64.is_finite(f)
+    }
+    return (try value.as_i64()).is_ok()
   }
   let cursor = value
-  if value.kind()? == .Object {
+  if kind == .Object {
+    if depth + 1 > store.MAX_PAYLOAD_DEPTH { return false }
+    let seen = Set.new<str>()
     loop {
       let .Some(field) = cursor.next_field()? else { break }
-      if !valid_payload(field.value)? { return false }
+      let key = field.key_str()?
+      if !seen.insert(move key) { return false }
+      if !valid_payload_at(field.value, depth + 1)? { return false }
     }
   }
-  if value.kind()? == .Array {
+  if kind == .Array {
+    if depth + 1 > store.MAX_PAYLOAD_DEPTH { return false }
     loop {
       let .Some(item) = cursor.next_elem()? else { break }
-      if !valid_payload(item)? { return false }
+      if !valid_payload_at(item, depth + 1)? { return false }
     }
   }
   true
 }
 
-fn route(db: store.Store, r: Request, call: str, state: str) -> Reply
+fn only_fields(obj: std.json.Cursor, keys: Vec<str>) -> bool fails { std.json.Bad } {
+  let cursor = obj
+  let seen = Set.new<str>()
+  loop {
+    let .Some(field) = cursor.next_field()? else { break }
+    let key = field.key_str()?
+    if !keys.contains(key) || !seen.insert(move key) { return false }
+  }
+  true
+}
+
+fn decode_payload_map(cursor: std.json.Cursor) -> Option<Map<str, std.json.Value>> fails { std.json.Bad } {
+  if cursor.kind()? != .Object { return .None }
+  let top = cursor
+  let seen = Set.new<str>()
+  loop {
+    let .Some(field) = top.next_field()? else { break }
+    let key = field.key_str()?
+    if !seen.insert(move key) { return .None }
+    if !valid_payload_at(field.value, 0)? { return .None }
+  }
+  let decoded_opt: Option<std.json.Value> = try std.json.decode_value_bytes(cursor.raw()?, store.MAX_PAYLOAD_DEPTH + 2)
+  let .Some(val) = decoded_opt else { return .None }
+  let .Object { keys, values } = val else { return .None }
+  let map = Map.new<str, std.json.Value>()
+  for i in 0..keys.len() {
+    map.insert(keys[i].clone(), values[i].clone())
+  }
+  if !store.valid_payload_map(map) { return .None }
+  .Some(map)
+}
+
+fn decode_subjects(cursor: std.json.Cursor) -> Option<Vec<str>> fails { std.json.Bad } {
+  if cursor.kind()? != .Array { return .None }
+  let items = cursor
+  let out = Vec.new<str>()
+  loop {
+    let .Some(item) = items.next_elem()? else { break }
+    if out.len() >= 50 { return .None }
+    let s_opt: Option<str> = try item.as_str()
+    let .Some(s) = s_opt else { return .None }
+    let parsed: Option<std.Uuid> = try std.Uuid.parse(s)
+    let .Some(uuid) = parsed else { return .None }
+    out.push(uuid.text())
+  }
+  .Some(out)
+}
+
+fn route(db: store.Store, r: Request, call: str, state: str, cache_dir: str) -> Reply
     needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random }
     fails { store.Invalid, std.json.Bad, std.os.Errno, std.sys.IoError, std.Malformed } {
   let bytes = std.bytes.of_str(r.body)
@@ -146,22 +205,68 @@ fn route(db: store.Store, r: Request, call: str, state: str) -> Reply
     }
   }
   if call == "remember" {
-    let kind = obj.field("kind")?.as_str() ?? ""
-    if !valid_kind(kind) { return bad("`kind` must be episode, fact, intent or trait.") }
-    let content = obj.field("content")?.as_str() ?? ""
+    if obj.kind()? != .Object { return bad("The body must be a JSON object.") }
+    if !only_fields(obj, ["kind", "content", "channel_id", "subject_ids", "valid_to", "source_type", "payload"])? {
+      return bad("Unknown field in memory record.")
+    }
+    let kind = ""
+    if obj.get_field("kind")? is .Some(kc) {
+      let k_opt: Option<str> = try kc.as_str()
+      let .Some(k_str) = k_opt else { return bad("`kind` must be fact, episode, intent, skill, trait, narrative or belief.") }
+      kind = k_str
+    }
+    if !valid_kind(kind) { return bad("`kind` must be fact, episode, intent, skill, trait, narrative or belief.") }
+    let content = ""
+    if obj.get_field("content")? is .Some(cc) {
+      let c_opt: Option<str> = try cc.as_str()
+      let .Some(c_str) = c_opt else { return bad("`content` must be a string of 1 to 20000 characters.") }
+      content = c_str
+    }
     if !valid_content(content) { return bad("`content` must be a string of 1 to 20000 characters.") }
-    if obj.opt_field("payload")? is .Some(payload) {
-      if payload.kind()? != .Object || !valid_payload(payload)? {
+    let channel_id: Option<str> = .None
+    if obj.opt_field("channel_id")? is .Some(ch) {
+      let ch_opt: Option<str> = try ch.as_str()
+      let .Some(ch_str) = ch_opt else { return bad("`channel_id` must be a UUID.") }
+      let parsed: Option<std.Uuid> = try std.Uuid.parse(ch_str)
+      let .Some(uuid) = parsed else { return bad("`channel_id` must be a UUID.") }
+      channel_id = .Some(uuid.text())
+    }
+    let subject_ids = Vec.new<str>()
+    if obj.get_field("subject_ids")? is .Some(subs) {
+      let .Some(parsed) = decode_subjects(subs)? else {
+        return bad("`subject_ids` must be a list of up to 50 UUIDs.")
+      }
+      subject_ids = parsed
+    }
+    let valid_to: Option<str> = .None
+    if obj.opt_field("valid_to")? is .Some(vt) {
+      let vt_opt: Option<str> = try vt.as_str()
+      let .Some(vt_str) = vt_opt else { return bad("`valid_to` must be an RFC 3339 timestamp.") }
+      let parsed: Option<std.time.Timestamp> = try std.time.parse_rfc3339(vt_str)
+      let .Some(ts) = parsed else { return bad("`valid_to` must be an RFC 3339 timestamp.") }
+      valid_to = .Some(store.timestamp(ts.ns))
+    }
+    let source_type = "inferred"
+    if obj.get_field("source_type")? is .Some(st) {
+      let st_opt: Option<str> = try st.as_str()
+      let .Some(st_str) = st_opt else { return bad("`source_type` must be a valid non-empty string.") }
+      if !store.valid_source_type(st_str) { return bad("`source_type` must be a valid non-empty string of at most 64 bytes.") }
+      source_type = st_str
+    }
+    let payload = Map.new<str, std.json.Value>()
+    if obj.get_field("payload")? is .Some(pl) {
+      let .Some(decoded) = decode_payload_map(pl)? else {
         return bad("`payload` must be an object with no null in it and no integer outside the signed 64-bit range.")
       }
-      return unsupported()
+      payload = decoded
     }
-    if !fields(obj, ["kind", "content"])? { return bad("Expected kind and content.") }
-    if kind != "fact" { return unsupported() }
-    let id = db.remember(r.agent, content)?
+    let rec = store.NewRecord {
+      content, kind, channel_id, subject_ids, valid_to, source_type, payload,
+    }
+    let id = db.remember_record(r.agent, rec)?
     return Reply { status: 201, body: "{\"id\":\"$id\"}" }
   }
-  if call == "list" { return list_facts(db, r)? }
+  if call == "list" { return list_facts(db, r, cache_dir)? }
   if call == "prime_with_person" {
     if obj.opt_field("channel_id")? is .Some(channel) {
       if !valid_uuid(channel) { return bad("`channel_id` must be a UUID.") }
@@ -198,7 +303,7 @@ fn route(db: store.Store, r: Request, call: str, state: str) -> Reply
         }
       }
     }
-    let index = build_index(db.list(r.agent)?)
+    let index = index_from_cached(db.load_index(r.agent, cache_dir)?)
     return Reply { status: 200, body: prime(index, text, standing, limit, cached, state, r.agent)? }
   }
   let end = if call == "pin" { r.path.len() - 4 } else { r.path.len() }
@@ -236,15 +341,75 @@ fn route(db: store.Store, r: Request, call: str, state: str) -> Reply
       _ => ?,
     }
   }
-  // edit
-  if obj.opt_field("kind")? is .Some(value) {
-    if !valid_kind(value.as_str() ?? "") { return bad("`kind` must be episode, fact, intent or trait.") }
+  // edit (PATCH /v1/memories/<id>)
+  if obj.kind()? != .Object { return bad("The body must be a JSON object.") }
+  if !only_fields(obj, ["content", "kind", "channel_id", "subject_ids", "valid_to", "source_type", "payload"])? {
+    return bad("Unknown field in patch.")
   }
-  if !fields(obj, ["content"])? { return unsupported() }
-  let content = obj.field("content")?.as_str()?
-  if !valid_content(content) { return bad("Content must contain 1 to 20000 characters.") }
+  let any_field = false
+  let patch = store.RecordPatch {}
+  if obj.get_field("content")? is .Some(c) {
+    any_field = true
+    let c_opt: Option<str> = try c.as_str()
+    let .Some(content) = c_opt else { return bad("Content must contain 1 to 20000 characters.") }
+    if !valid_content(content) { return bad("Content must contain 1 to 20000 characters.") }
+    patch.content = .Some(content)
+  }
+  if obj.get_field("kind")? is .Some(k) {
+    any_field = true
+    let k_opt: Option<str> = try k.as_str()
+    let .Some(kind) = k_opt else { return bad("`kind` must be fact, episode, intent, skill, trait, narrative or belief.") }
+    if !valid_kind(kind) { return bad("`kind` must be fact, episode, intent, skill, trait, narrative or belief.") }
+    patch.kind = .Some(kind)
+  }
+  if obj.get_field("channel_id")? is .Some(ch) {
+    any_field = true
+    if ch.kind()? == .Null {
+      patch.channel_id = .Clear
+    } else {
+      let ch_opt: Option<str> = try ch.as_str()
+      let .Some(ch_str) = ch_opt else { return bad("`channel_id` must be a UUID or null.") }
+      let parsed: Option<std.Uuid> = try std.Uuid.parse(ch_str)
+      let .Some(uuid) = parsed else { return bad("`channel_id` must be a UUID or null.") }
+      patch.channel_id = .Set { value: uuid.text() }
+    }
+  }
+  if obj.get_field("subject_ids")? is .Some(subs) {
+    any_field = true
+    let .Some(parsed) = decode_subjects(subs)? else {
+      return bad("`subject_ids` must be a list of up to 50 UUIDs.")
+    }
+    patch.subject_ids = .Some(parsed)
+  }
+  if obj.get_field("valid_to")? is .Some(vt) {
+    any_field = true
+    if vt.kind()? == .Null {
+      patch.valid_to = .Clear
+    } else {
+      let vt_opt: Option<str> = try vt.as_str()
+      let .Some(vt_str) = vt_opt else { return bad("`valid_to` must be an RFC 3339 timestamp or null.") }
+      let parsed: Option<std.time.Timestamp> = try std.time.parse_rfc3339(vt_str)
+      let .Some(ts) = parsed else { return bad("`valid_to` must be an RFC 3339 timestamp or null.") }
+      patch.valid_to = .Set { value: store.timestamp(ts.ns) }
+    }
+  }
+  if obj.get_field("source_type")? is .Some(st) {
+    any_field = true
+    let st_opt: Option<str> = try st.as_str()
+    let .Some(st_str) = st_opt else { return bad("`source_type` must be a valid non-empty string.") }
+    if !store.valid_source_type(st_str) { return bad("`source_type` must be a valid non-empty string of at most 64 bytes.") }
+    patch.source_type = .Some(st_str)
+  }
+  if obj.get_field("payload")? is .Some(pl) {
+    any_field = true
+    let .Some(decoded) = decode_payload_map(pl)? else {
+      return bad("`payload` must be an object with no null in it and no integer outside the signed 64-bit range.")
+    }
+    patch.payload = .Some(decoded)
+  }
+  if !any_field { return bad("Patch must include at least one field.") }
   try {
-    let fact = db.edit(r.agent, id, content)?
+    let fact = db.patch(r.agent, id, patch)?
     Reply { status: 200, body: std.json.encode(fact) }
   } catch {
     store.Missing {} => error(404, "not_found", "No memory has that id in this mind."),
